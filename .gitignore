@@ -1,0 +1,41 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Go binaries, build artifacts & coverage
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor / IDE local settings
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+tmp/
+
+# Internal agent workflow & governance (local only)
+.agents/
+AGENTS.md
+SPEC_CHECKLIST.md
+docs/adr/
