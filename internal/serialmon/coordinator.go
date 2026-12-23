@@ -1,0 +1,1055 @@
+package serialmon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+)
+
+const (
+	defaultWindowsReleaseGrace = 300 * time.Millisecond
+	defaultUnixReleaseGrace    = 50 * time.Millisecond
+	defaultReaderWaitTimeout   = 2 * time.Second
+	defaultPostResetSettle     = 300 * time.Millisecond
+)
+
+var defaultResumeBackoff = []time.Duration{
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	1000 * time.Millisecond,
+}
+
+// CoordinatorOption configures a PortCoordinator.
+type CoordinatorOption func(*PortCoordinator)
+
+// WithClock overrides the clock used for timestamps, idle flushes, and sleeps.
+func WithClock(clock domain.Clock) CoordinatorOption {
+	return func(c *PortCoordinator) {
+		if clock != nil {
+			c.clock = clock
+		}
+	}
+}
+
+// WithLogger sets the structured logger (defaults to slog.DiscardHandler).
+func WithLogger(logger *slog.Logger) CoordinatorOption {
+	return func(c *PortCoordinator) {
+		if logger != nil {
+			c.logger = logger
+		}
+	}
+}
+
+// WithBufferConfig sets the per-port RingBuffer limits.
+func WithBufferConfig(cfg RingBufferConfig) CoordinatorOption {
+	return func(c *PortCoordinator) {
+		c.bufCfg = NormalizeRingBufferConfig(cfg)
+	}
+}
+
+// WithHeuristicsConfig sets thresholds for Diagnose analysis.
+func WithHeuristicsConfig(cfg HeuristicsConfig) CoordinatorOption {
+	return func(c *PortCoordinator) {
+		c.heuristicsCfg = NormalizeHeuristicsConfig(cfg)
+	}
+}
+
+// WithReleaseGrace configures the OS handle-release settle delay between closing
+// the monitor handle and running an upload.
+func WithReleaseGrace(d time.Duration) CoordinatorOption {
+	return func(c *PortCoordinator) {
+		if d >= 0 {
+			c.releaseGrace = d
+		}
+	}
+}
+
+// WithReaderWaitTimeout configures the maximum time to wait for a reader goroutine to exit.
+func WithReaderWaitTimeout(d time.Duration) CoordinatorOption {
+	return func(c *PortCoordinator) {
+		if d > 0 {
+			c.readerWaitTimeout = d
+		}
+	}
+}
+
+// WithPostResetSettle configures the delay after a successful upload before reopening the monitor.
+func WithPostResetSettle(d time.Duration) CoordinatorOption {
+	return func(c *PortCoordinator) {
+		if d >= 0 {
+			c.postResetSettle = d
+		}
+	}
+}
+
+// WithResumeBackoff configures retry delays when reopening the serial monitor after upload.
+func WithResumeBackoff(delays []time.Duration) CoordinatorOption {
+	return func(c *PortCoordinator) {
+		if len(delays) > 0 {
+			cp := make([]time.Duration, len(delays))
+			copy(cp, delays)
+			c.resumeBackoff = cp
+		}
+	}
+}
+
+// StartRequest specifies parameters for starting a serial monitor session.
+type StartRequest struct {
+	Port     string `json:"port"`
+	BaudRate int    `json:"baud_rate"`
+	DataBits int    `json:"data_bits,omitempty"`
+}
+
+// ReadRequest specifies parameters for reading buffered lines from a monitored port.
+type ReadRequest struct {
+	Port  string `json:"port"`
+	Since uint64 `json:"since,omitempty"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+// PortStatus describes the current FSM ownership state and buffer stats of a port.
+type PortStatus struct {
+	Port             string           `json:"port"`
+	NormalizedKey    string           `json:"normalized_key"`
+	State            domain.PortState `json:"state"`
+	BaudRate         int              `json:"baud_rate,omitempty"`
+	MonitorStartedAt time.Time        `json:"monitor_started_at,omitempty"`
+	LastError        string           `json:"last_error,omitempty"`
+	Buffer           BufferStats      `json:"buffer"`
+}
+
+// UploadLockRequest specifies parameters for PortCoordinator.WithUploadLock.
+type UploadLockRequest struct {
+	Port          string `json:"port"`
+	ResumeMonitor bool   `json:"resume_monitor"`
+}
+
+// UploadOutcome carries optional metadata returned by the upload callback.
+type UploadOutcome struct {
+	UpdatedUploadPort string `json:"updated_upload_port,omitempty"`
+}
+
+// UploadLockResult summarizes the upload lock transition and post-upload monitor resume.
+type UploadLockResult struct {
+	Port          string           `json:"port"`
+	WasMonitoring bool             `json:"was_monitoring"`
+	Resumed       bool             `json:"resumed"`
+	ResumedPort   string           `json:"resumed_port,omitempty"`
+	FinalState    domain.PortState `json:"final_state"`
+	ResumeWarning string           `json:"resume_warning,omitempty"`
+	Outcome       UploadOutcome    `json:"outcome,omitempty"`
+}
+
+type portSession struct {
+	mu               sync.Mutex
+	key              string
+	rawPort          string
+	retired          bool
+	state            domain.PortState
+	baudRate         int
+	dataBits         int
+	monitorStartedAt time.Time
+	lastErr          error
+	buf              *RingBuffer
+
+	port       SerialPort
+	cancel     context.CancelFunc
+	readerDone chan struct{}
+}
+
+// PortCoordinator enforces exclusive per-port serial ownership via an explicit FSM:
+// closed -> monitoring -> releasing -> uploading -> monitoring (or closed).
+//
+// Lock ordering invariant: ALWAYS acquire c.mu before s.mu, NEVER c.mu while holding s.mu.
+// No mutex is ever held across blocking I/O (Open, Read, Close, <-readerDone, sleepCtx, or fn).
+type PortCoordinator struct {
+	opener            SerialOpener
+	clock             domain.Clock
+	logger            *slog.Logger
+	bufCfg            RingBufferConfig
+	heuristicsCfg     HeuristicsConfig
+	releaseGrace      time.Duration
+	readerWaitTimeout time.Duration
+	postResetSettle   time.Duration
+	resumeBackoff     []time.Duration
+
+	mu       sync.Mutex
+	closing  bool
+	sessions map[string]*portSession
+}
+
+// NewPortCoordinator constructs a PortCoordinator using opener and optional settings.
+func NewPortCoordinator(opener SerialOpener, opts ...CoordinatorOption) *PortCoordinator {
+	grace := defaultUnixReleaseGrace
+	if runtime.GOOS == "windows" {
+		grace = defaultWindowsReleaseGrace
+	}
+	backoff := make([]time.Duration, len(defaultResumeBackoff))
+	copy(backoff, defaultResumeBackoff)
+
+	c := &PortCoordinator{
+		opener:            opener,
+		clock:             domain.RealClock{},
+		logger:            slog.New(slog.DiscardHandler),
+		bufCfg:            NormalizeRingBufferConfig(RingBufferConfig{}),
+		heuristicsCfg:     NormalizeHeuristicsConfig(HeuristicsConfig{}),
+		releaseGrace:      grace,
+		readerWaitTimeout: defaultReaderWaitTimeout,
+		postResetSettle:   defaultPostResetSettle,
+		resumeBackoff:     backoff,
+		sessions:          make(map[string]*portSession),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// StartMonitor transitions a closed port to monitoring and launches its reader goroutine.
+func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (PortStatus, error) {
+	if c.opener == nil {
+		return PortStatus{}, domain.NewError(domain.ErrInternal, "serial opener is not configured", "")
+	}
+	key, err := fsguard.NormalizePortKey(req.Port)
+	if err != nil {
+		return PortStatus{}, err
+	}
+	baud := req.BaudRate
+	if baud == 0 {
+		baud = DefaultBaudRate
+	}
+	openCfg, err := (OpenConfig{
+		Port:        req.Port,
+		BaudRate:    baud,
+		DataBits:    req.DataBits,
+		ReadTimeout: DefaultReadTimeout,
+	}).Validate()
+	if err != nil {
+		return PortStatus{}, err
+	}
+
+	var s *portSession
+	var sessionCtx context.Context
+	var cancel context.CancelFunc
+	var readerDone chan struct{}
+	var buf *RingBuffer
+
+	for {
+		c.mu.Lock()
+		if c.closing {
+			c.mu.Unlock()
+			return PortStatus{}, domain.NewError(
+				domain.ErrPortBusyInState,
+				"serial coordinator is shutting down",
+				"Restart the server before opening new serial monitors.",
+			)
+		}
+		s = c.sessions[key]
+		if s == nil {
+			s = &portSession{
+				key:     key,
+				rawPort: openCfg.Port,
+				state:   domain.PortStateClosed,
+			}
+			c.sessions[key] = s
+		}
+		s.mu.Lock()
+		c.mu.Unlock()
+
+		if s.retired {
+			s.mu.Unlock()
+			continue
+		}
+		if s.state != domain.PortStateClosed {
+			state := s.state
+			s.mu.Unlock()
+			return PortStatus{}, portBusyError(openCfg.Port, state, "start monitor")
+		}
+
+		sessionCtx, cancel = context.WithCancel(context.Background())
+		readerDone = make(chan struct{})
+		buf = NewRingBuffer(c.bufCfg)
+
+		s.rawPort = openCfg.Port
+		s.state = domain.PortStateMonitoring
+		s.baudRate = openCfg.BaudRate
+		s.dataBits = openCfg.DataBits
+		s.monitorStartedAt = c.clock.Now()
+		s.lastErr = nil
+		s.buf = buf
+		s.cancel = cancel
+		s.readerDone = readerDone
+		s.port = nil
+		s.mu.Unlock()
+		break
+	}
+
+	// Tie open cancellation to both caller ctx and sessionCtx (so StopMonitor/CloseAll can abort).
+	openCtx, stopOpenCancel := context.WithCancel(ctx)
+	stopWatcher := context.AfterFunc(sessionCtx, stopOpenCancel)
+	port, openErr := c.opener.Open(openCtx, openCfg)
+	stopWatcher()
+	stopOpenCancel()
+
+	if openErr != nil {
+		classified := ClassifyPortError(openCfg.Port, openErr)
+		cancel()
+		close(readerDone)
+		s.mu.Lock()
+		if !s.retired && s.readerDone == readerDone {
+			s.state = domain.PortStateClosed
+			s.cancel = nil
+			s.readerDone = nil
+			s.port = nil
+			s.lastErr = classified
+		}
+		s.mu.Unlock()
+		return PortStatus{}, classified
+	}
+
+	// Verify session was not stopped or retired while Open was in flight.
+	s.mu.Lock()
+	if s.retired || sessionCtx.Err() != nil || s.state != domain.PortStateMonitoring || s.readerDone != readerDone {
+		if !s.retired && s.readerDone == readerDone {
+			s.state = domain.PortStateClosed
+			s.cancel = nil
+			s.readerDone = nil
+			s.port = nil
+		}
+		s.mu.Unlock()
+		cancel()
+		_ = port.Close()
+		close(readerDone)
+		return PortStatus{}, context.Canceled
+	}
+	s.port = port
+	s.monitorStartedAt = c.clock.Now()
+	st := statusFromSessionLocked(s, c.clock.Now())
+	s.mu.Unlock()
+
+	go c.readLoop(s, sessionCtx, port, buf, openCfg.Port, readerDone)
+	return st, nil
+}
+
+// ReadMonitor flushes any idle partial line and reads buffered entries with cursor metadata.
+// Safe to call even while an upload is active on the same port.
+func (c *PortCoordinator) ReadMonitor(req ReadRequest) (ReadResult, error) {
+	key, err := fsguard.NormalizePortKey(req.Port)
+	if err != nil {
+		return ReadResult{}, err
+	}
+	c.mu.Lock()
+	s := c.sessions[key]
+	if s == nil {
+		c.mu.Unlock()
+		return ReadResult{}, nil
+	}
+	s.mu.Lock()
+	buf := s.buf
+	s.mu.Unlock()
+	c.mu.Unlock()
+
+	if buf == nil {
+		return ReadResult{}, nil
+	}
+	buf.FlushIfIdle(c.clock.Now())
+	return buf.Read(req.Since, req.Limit), nil
+}
+
+// StopMonitor deterministically stops a monitoring session and closes its OS handle.
+// Stopping an already-closed port is idempotent; stopping a releasing/uploading port
+// fast-fails with ErrPortBusyInState.
+func (c *PortCoordinator) StopMonitor(ctx context.Context, portName string) (PortStatus, error) {
+	key, err := fsguard.NormalizePortKey(portName)
+	if err != nil {
+		return PortStatus{}, err
+	}
+
+	c.mu.Lock()
+	s := c.sessions[key]
+	if s == nil {
+		c.mu.Unlock()
+		return PortStatus{
+			Port:          portName,
+			NormalizedKey: key,
+			State:         domain.PortStateClosed,
+		}, nil
+	}
+	s.mu.Lock()
+	c.mu.Unlock()
+
+	switch s.state {
+	case domain.PortStateClosed:
+		st := statusFromSessionLocked(s, c.clock.Now())
+		s.mu.Unlock()
+		return st, nil
+	case domain.PortStateReleasing, domain.PortStateUploading:
+		state := s.state
+		s.mu.Unlock()
+		return PortStatus{}, portBusyError(portName, state, "stop monitor")
+	case domain.PortStateMonitoring:
+		cancel, port, readerDone, buf := detachReaderLocked(s)
+		s.state = domain.PortStateReleasing
+		s.mu.Unlock()
+
+		waitErr := c.stopReader(ctx, cancel, port, readerDone, buf)
+
+		s.mu.Lock()
+		if !s.retired {
+			s.state = domain.PortStateClosed
+			if waitErr != nil {
+				s.lastErr = waitErr
+			}
+		}
+		st := statusFromSessionLocked(s, c.clock.Now())
+		s.mu.Unlock()
+		return st, waitErr
+	default:
+		state := s.state
+		s.mu.Unlock()
+		return PortStatus{}, portBusyError(portName, state, "stop monitor")
+	}
+}
+
+// WithUploadLock enforces exclusive port ownership across an upload callback fn.
+// If the port was monitoring, it performs monitoring -> releasing -> uploading without
+// any open/close probe, invokes fn with zero mutexes held, and optionally resumes
+// monitoring after post-reset settling and bounded retry backoff.
+func (c *PortCoordinator) WithUploadLock(ctx context.Context, req UploadLockRequest, fn func(context.Context) (UploadOutcome, error)) (UploadLockResult, error) {
+	if fn == nil {
+		return UploadLockResult{}, domain.NewError(domain.ErrValidation, "upload callback must not be nil", "")
+	}
+	key, err := fsguard.NormalizePortKey(req.Port)
+	if err != nil {
+		return UploadLockResult{}, err
+	}
+
+	var s *portSession
+	var wasMonitoring bool
+	var savedBaud, savedDataBits int
+	var savedRawPort string
+	var cancel context.CancelFunc
+	var port SerialPort
+	var readerDone chan struct{}
+	var buf *RingBuffer
+
+	for {
+		c.mu.Lock()
+		if c.closing {
+			c.mu.Unlock()
+			return UploadLockResult{}, domain.NewError(
+				domain.ErrPortBusyInState,
+				"serial coordinator is shutting down",
+				"Restart the server before uploading firmware.",
+			)
+		}
+		s = c.sessions[key]
+		if s == nil {
+			s = &portSession{
+				key:     key,
+				rawPort: req.Port,
+				state:   domain.PortStateClosed,
+			}
+			c.sessions[key] = s
+		}
+		s.mu.Lock()
+		c.mu.Unlock()
+
+		if s.retired {
+			s.mu.Unlock()
+			continue
+		}
+		switch s.state {
+		case domain.PortStateReleasing, domain.PortStateUploading:
+			state := s.state
+			s.mu.Unlock()
+			return UploadLockResult{}, portBusyError(req.Port, state, "upload")
+		case domain.PortStateClosed:
+			wasMonitoring = false
+			s.rawPort = req.Port
+			s.state = domain.PortStateUploading
+			s.lastErr = nil
+			s.mu.Unlock()
+		case domain.PortStateMonitoring:
+			wasMonitoring = true
+			savedBaud = s.baudRate
+			savedDataBits = s.dataBits
+			savedRawPort = s.rawPort
+			cancel, port, readerDone, buf = detachReaderLocked(s)
+			s.state = domain.PortStateReleasing
+			s.lastErr = nil
+			s.mu.Unlock()
+		default:
+			state := s.state
+			s.mu.Unlock()
+			return UploadLockResult{}, portBusyError(req.Port, state, "upload")
+		}
+		break
+	}
+
+	completed := false
+	readerStopped := !wasMonitoring
+	defer func() {
+		if completed {
+			return
+		}
+		// Never swallow panics; ensure detached reader teardown and reset FSM to closed.
+		if !readerStopped {
+			_ = c.stopReader(context.Background(), cancel, port, readerDone, buf)
+		}
+		c.transitionClosed(s, domain.NewError(domain.ErrInternal, "upload aborted unexpectedly (panic)", ""))
+	}()
+
+	if wasMonitoring {
+		stopErr := c.stopReader(ctx, cancel, port, readerDone, buf)
+		readerStopped = true
+		if stopErr != nil {
+			c.transitionClosed(s, stopErr)
+			completed = true
+			return UploadLockResult{
+				Port:          req.Port,
+				WasMonitoring: true,
+				FinalState:    domain.PortStateClosed,
+			}, stopErr
+		}
+		if sleepErr := c.sleepCtx(ctx, c.releaseGrace); sleepErr != nil {
+			c.transitionClosed(s, sleepErr)
+			completed = true
+			return UploadLockResult{
+				Port:          req.Port,
+				WasMonitoring: true,
+				FinalState:    domain.PortStateClosed,
+			}, sleepErr
+		}
+
+		c.mu.Lock()
+		closing := c.closing
+		s.mu.Lock()
+		if closing || s.retired {
+			if !s.retired {
+				s.state = domain.PortStateClosed
+			}
+			s.mu.Unlock()
+			c.mu.Unlock()
+			completed = true
+			return UploadLockResult{
+				Port:          req.Port,
+				WasMonitoring: true,
+				FinalState:    domain.PortStateClosed,
+			}, domain.NewError(domain.ErrPortBusyInState, "serial coordinator is shutting down", "")
+		}
+		s.state = domain.PortStateUploading
+		s.mu.Unlock()
+		c.mu.Unlock()
+	}
+
+	// Execute upload callback with ZERO mutexes held.
+	outcome, uploadErr := fn(ctx)
+	if uploadErr != nil {
+		c.transitionClosed(s, uploadErr)
+		completed = true
+		return UploadLockResult{
+			Port:          req.Port,
+			WasMonitoring: wasMonitoring,
+			FinalState:    domain.PortStateClosed,
+			Outcome:       outcome,
+		}, uploadErr
+	}
+
+	if !wasMonitoring || !req.ResumeMonitor {
+		c.transitionClosed(s, nil)
+		completed = true
+		return UploadLockResult{
+			Port:          req.Port,
+			WasMonitoring: wasMonitoring,
+			FinalState:    domain.PortStateClosed,
+			Outcome:       outcome,
+		}, nil
+	}
+
+	res := c.resumeAfterUpload(ctx, s, key, req.Port, savedRawPort, savedBaud, savedDataBits, outcome)
+	completed = true
+	return res, nil
+}
+
+func (c *PortCoordinator) resumeAfterUpload(
+	ctx context.Context,
+	s *portSession,
+	origKey, origReqPort, savedRawPort string,
+	baud, dataBits int,
+	outcome UploadOutcome,
+) UploadLockResult {
+	res := UploadLockResult{
+		Port:          origReqPort,
+		WasMonitoring: true,
+		FinalState:    domain.PortStateClosed,
+		Outcome:       outcome,
+	}
+
+	targetRaw := savedRawPort
+	if strings.TrimSpace(outcome.UpdatedUploadPort) != "" {
+		targetRaw = outcome.UpdatedUploadPort
+	}
+	targetKey, err := fsguard.NormalizePortKey(targetRaw)
+	if err != nil {
+		c.transitionClosed(s, err)
+		res.ResumeWarning = fmt.Sprintf("upload succeeded, but could not resume monitoring on invalid updated port %q: %v", targetRaw, err)
+		return res
+	}
+
+	if sleepErr := c.sleepCtx(ctx, c.postResetSettle); sleepErr != nil {
+		c.transitionClosed(s, sleepErr)
+		res.ResumeWarning = fmt.Sprintf("upload succeeded, but post-reset wait before resuming %s was canceled: %v", targetRaw, sleepErr)
+		return res
+	}
+
+	// Handle USB-CDC re-enumeration to a different normalized port key.
+	if targetKey != origKey {
+		c.mu.Lock()
+		if c.closing {
+			c.mu.Unlock()
+			c.transitionClosed(s, nil)
+			res.ResumeWarning = fmt.Sprintf("upload succeeded, but coordinator is shutting down; monitor on %s was not resumed", targetRaw)
+			return res
+		}
+		if existing := c.sessions[targetKey]; existing != nil && existing != s {
+			existing.mu.Lock()
+			if existing.state != domain.PortStateClosed {
+				existingState := existing.state
+				existing.mu.Unlock()
+				c.mu.Unlock()
+				c.transitionClosed(s, nil)
+				res.ResumeWarning = fmt.Sprintf("upload succeeded, but updated port %s is already busy in state %s; monitor was not resumed", targetRaw, existingState)
+				return res
+			}
+			existing.retired = true
+			existing.mu.Unlock()
+		}
+		s.mu.Lock()
+		if s.retired {
+			s.mu.Unlock()
+			c.mu.Unlock()
+			res.ResumeWarning = fmt.Sprintf("upload succeeded, but session for %s was retired before resuming %s", origReqPort, targetRaw)
+			return res
+		}
+		delete(c.sessions, origKey)
+		c.sessions[targetKey] = s
+		s.key = targetKey
+		s.rawPort = targetRaw
+		s.mu.Unlock()
+		c.mu.Unlock()
+	}
+
+	openCfg, err := (OpenConfig{
+		Port:        targetRaw,
+		BaudRate:    baud,
+		DataBits:    dataBits,
+		ReadTimeout: DefaultReadTimeout,
+	}).Validate()
+	if err != nil {
+		c.transitionClosed(s, err)
+		res.ResumeWarning = fmt.Sprintf("upload succeeded, but could not validate resume config for %s: %v", targetRaw, err)
+		return res
+	}
+
+	var lastOpenErr error
+	totalAttempts := len(c.resumeBackoff) + 1
+	for attempt := 0; attempt < totalAttempts; attempt++ {
+		if attempt > 0 {
+			if sleepErr := c.sleepCtx(ctx, c.resumeBackoff[attempt-1]); sleepErr != nil {
+				c.transitionClosed(s, sleepErr)
+				res.ResumeWarning = fmt.Sprintf("upload succeeded, but retry wait to resume monitor on %s was canceled: %v", targetRaw, sleepErr)
+				return res
+			}
+		}
+
+		c.mu.Lock()
+		closing := c.closing
+		c.mu.Unlock()
+		if closing {
+			c.transitionClosed(s, nil)
+			res.ResumeWarning = fmt.Sprintf("upload succeeded, but coordinator is shutting down; monitor on %s was not resumed", targetRaw)
+			return res
+		}
+
+		port, openErr := c.opener.Open(ctx, openCfg)
+		if openErr != nil {
+			lastOpenErr = ClassifyPortError(openCfg.Port, openErr)
+			c.logger.Warn("failed to reopen serial monitor after upload",
+				"port", openCfg.Port,
+				"attempt", attempt+1,
+				"max_attempts", totalAttempts,
+				"error", lastOpenErr,
+			)
+			continue
+		}
+
+		sessionCtx, cancel := context.WithCancel(context.Background())
+		readerDone := make(chan struct{})
+
+		c.mu.Lock()
+		closing = c.closing
+		s.mu.Lock()
+		if closing || s.retired {
+			if !s.retired {
+				s.state = domain.PortStateClosed
+			}
+			s.mu.Unlock()
+			c.mu.Unlock()
+			cancel()
+			_ = port.Close()
+			close(readerDone)
+			res.ResumeWarning = fmt.Sprintf("upload succeeded, but coordinator closed before monitor on %s resumed", targetRaw)
+			return res
+		}
+		if s.buf == nil {
+			s.buf = NewRingBuffer(c.bufCfg)
+		}
+		buf := s.buf
+		s.rawPort = openCfg.Port
+		s.state = domain.PortStateMonitoring
+		s.port = port
+		s.cancel = cancel
+		s.readerDone = readerDone
+		s.monitorStartedAt = c.clock.Now()
+		s.lastErr = nil
+		s.mu.Unlock()
+		c.mu.Unlock()
+
+		go c.readLoop(s, sessionCtx, port, buf, openCfg.Port, readerDone)
+		res.Resumed = true
+		res.ResumedPort = openCfg.Port
+		res.FinalState = domain.PortStateMonitoring
+		return res
+	}
+
+	c.transitionClosed(s, lastOpenErr)
+	res.ResumeWarning = fmt.Sprintf("upload succeeded, but failed to reopen serial monitor on %s after %d attempts: %v", targetRaw, totalAttempts, lastOpenErr)
+	return res
+}
+
+// Status returns a point-in-time snapshot of a port's ownership state and buffer stats.
+func (c *PortCoordinator) Status(portName string) PortStatus {
+	key, err := fsguard.NormalizePortKey(portName)
+	if err != nil {
+		return PortStatus{
+			Port:      portName,
+			State:     domain.PortStateClosed,
+			LastError: err.Error(),
+		}
+	}
+	c.mu.Lock()
+	s := c.sessions[key]
+	if s == nil {
+		c.mu.Unlock()
+		return PortStatus{
+			Port:          portName,
+			NormalizedKey: key,
+			State:         domain.PortStateClosed,
+		}
+	}
+	s.mu.Lock()
+	st := statusFromSessionLocked(s, c.clock.Now())
+	s.mu.Unlock()
+	c.mu.Unlock()
+	return st
+}
+
+// ListStates returns snapshots of all tracked ports sorted by normalized key.
+func (c *PortCoordinator) ListStates() []PortStatus {
+	now := c.clock.Now()
+	c.mu.Lock()
+	out := make([]PortStatus, 0, len(c.sessions))
+	for _, s := range c.sessions {
+		s.mu.Lock()
+		out = append(out, statusFromSessionLocked(s, now))
+		s.mu.Unlock()
+	}
+	c.mu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].NormalizedKey < out[j].NormalizedKey
+	})
+	return out
+}
+
+// Diagnose runs boot-loop, wrong-baud, silence, and crash-marker heuristics on a port snapshot.
+func (c *PortCoordinator) Diagnose(portName string) DiagnoseReport {
+	now := c.clock.Now()
+	key, err := fsguard.NormalizePortKey(portName)
+	if err != nil {
+		return Analyze(portName, c.heuristicsCfg, AnalysisInput{
+			Now:       now,
+			PortState: domain.PortStateClosed,
+		})
+	}
+
+	c.mu.Lock()
+	s := c.sessions[key]
+	if s == nil {
+		c.mu.Unlock()
+		return Analyze(portName, c.heuristicsCfg, AnalysisInput{
+			Now:       now,
+			PortState: domain.PortStateClosed,
+		})
+	}
+	s.mu.Lock()
+	state := s.state
+	baud := s.baudRate
+	startedAt := s.monitorStartedAt
+	buf := s.buf
+	rawPort := s.rawPort
+	s.mu.Unlock()
+	c.mu.Unlock()
+
+	input := AnalysisInput{
+		Now:              now,
+		PortState:        state,
+		ConfiguredBaud:   baud,
+		MonitorStartedAt: startedAt,
+	}
+	if buf != nil {
+		buf.FlushIfIdle(now)
+		stats := buf.Stats()
+		input.LastByteAt = stats.LastByteAt
+		input.TotalBytes = stats.TotalBytes
+		input.Entries = buf.SnapshotLines(0)
+		input.RawTail = buf.RawTail()
+		input.RawTailWrapped = buf.RawTailWrapped()
+	}
+	return Analyze(rawPort, c.heuristicsCfg, input)
+}
+
+// CloseAll prevents new operations and concurrently stops and closes all active sessions.
+func (c *PortCoordinator) CloseAll(ctx context.Context) error {
+	c.mu.Lock()
+	c.closing = true
+	sessions := make([]*portSession, 0, len(c.sessions))
+	for _, s := range c.sessions {
+		sessions = append(sessions, s)
+	}
+	c.mu.Unlock()
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+
+	for _, s := range sessions {
+		s.mu.Lock()
+		if s.state == domain.PortStateClosed && s.port == nil && s.readerDone == nil {
+			s.mu.Unlock()
+			continue
+		}
+		cancel, port, readerDone, buf := detachReaderLocked(s)
+		if cancel == nil && port == nil && readerDone == nil {
+			if s.state != domain.PortStateUploading {
+				s.state = domain.PortStateClosed
+			}
+			s.mu.Unlock()
+			continue
+		}
+		rawPort := s.rawPort
+		s.state = domain.PortStateReleasing
+		s.mu.Unlock()
+
+		wg.Add(1)
+		go func(sess *portSession, pName string, cn context.CancelFunc, pt SerialPort, rd chan struct{}, rb *RingBuffer) {
+			defer wg.Done()
+			err := c.stopReader(ctx, cn, pt, rd, rb)
+			sess.mu.Lock()
+			if !sess.retired {
+				sess.state = domain.PortStateClosed
+				if err != nil {
+					sess.lastErr = err
+				}
+			}
+			sess.mu.Unlock()
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("close %s: %w", pName, err))
+				mu.Unlock()
+			}
+		}(s, rawPort, cancel, port, readerDone, buf)
+	}
+
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (c *PortCoordinator) readLoop(s *portSession, ctx context.Context, port SerialPort, buf *RingBuffer, rawPort string, readerDone chan struct{}) {
+	defer close(readerDone)
+	tmp := make([]byte, 4096)
+
+	for {
+		if ctx.Err() != nil {
+			buf.FlushPartial(c.clock.Now())
+			return
+		}
+		n, err := port.Read(tmp)
+		if n > 0 {
+			buf.Append(tmp[:n], c.clock.Now())
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				buf.FlushPartial(c.clock.Now())
+				return
+			}
+			if isTimeoutErr(err) {
+				buf.FlushIfIdle(c.clock.Now())
+				continue
+			}
+			buf.FlushPartial(c.clock.Now())
+			var classified error
+			if !errors.Is(err, io.EOF) {
+				classified = ClassifyPortError(rawPort, err)
+			}
+			s.mu.Lock()
+			if !s.retired && s.port == port && s.state == domain.PortStateMonitoring {
+				s.state = domain.PortStateClosed
+				s.port = nil
+				s.cancel = nil
+				s.readerDone = nil
+				s.lastErr = classified
+			}
+			s.mu.Unlock()
+			_ = port.Close()
+			return
+		}
+		if n == 0 {
+			buf.FlushIfIdle(c.clock.Now())
+		}
+	}
+}
+
+func (c *PortCoordinator) stopReader(ctx context.Context, cancel context.CancelFunc, port SerialPort, readerDone chan struct{}, buf *RingBuffer) error {
+	if cancel != nil {
+		cancel()
+	}
+	if port != nil {
+		if err := port.Close(); err != nil {
+			c.logger.Warn("serial port close returned error", "error", err)
+		}
+	}
+	var waitErr error
+	if readerDone != nil {
+		waitErr = c.waitReaderDone(ctx, readerDone)
+	}
+	if buf != nil {
+		buf.FlushPartial(c.clock.Now())
+	}
+	return waitErr
+}
+
+func (c *PortCoordinator) waitReaderDone(ctx context.Context, readerDone chan struct{}) error {
+	timer := time.NewTimer(c.readerWaitTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-readerDone:
+		return nil
+	case <-ctx.Done():
+		return domain.WrapError(
+			domain.ErrTimeout,
+			"canceled while waiting for serial reader goroutine to exit",
+			"Ensure the serial port handle is responsive and retry.",
+			ctx.Err(),
+		)
+	case <-timer.C:
+		return domain.NewError(
+			domain.ErrTimeout,
+			fmt.Sprintf("timed out after %s waiting for serial reader goroutine to exit", c.readerWaitTimeout),
+			"Verify the USB-serial driver has not stalled; unplug and replug the board if the port remains unresponsive.",
+		)
+	}
+}
+
+func (c *PortCoordinator) sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	if _, isReal := c.clock.(domain.RealClock); isReal {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case <-c.clock.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *PortCoordinator) transitionClosed(s *portSession, lastErr error) {
+	s.mu.Lock()
+	if !s.retired {
+		s.state = domain.PortStateClosed
+		s.lastErr = lastErr
+	}
+	s.mu.Unlock()
+}
+
+func detachReaderLocked(s *portSession) (context.CancelFunc, SerialPort, chan struct{}, *RingBuffer) {
+	cancel := s.cancel
+	port := s.port
+	readerDone := s.readerDone
+	buf := s.buf
+	s.cancel = nil
+	s.port = nil
+	s.readerDone = nil
+	return cancel, port, readerDone, buf
+}
+
+func statusFromSessionLocked(s *portSession, now time.Time) PortStatus {
+	st := PortStatus{
+		Port:             s.rawPort,
+		NormalizedKey:    s.key,
+		State:            s.state,
+		BaudRate:         s.baudRate,
+		MonitorStartedAt: s.monitorStartedAt,
+	}
+	if s.lastErr != nil {
+		st.LastError = s.lastErr.Error()
+	}
+	if s.buf != nil {
+		s.buf.FlushIfIdle(now)
+		st.Buffer = s.buf.Stats()
+	}
+	return st
+}
+
+func portBusyError(port string, state domain.PortState, op string) *domain.DoctorError {
+	return domain.NewError(
+		domain.ErrPortBusyInState,
+		fmt.Sprintf("cannot %s on port %s while in state %s", op, port, state),
+		"Wait for the current operation to finish or stop the active monitor before retrying.",
+	).WithDetails(map[string]any{
+		"port":  port,
+		"state": string(state),
+		"op":    op,
+	})
+}
+
+func isTimeoutErr(err error) bool {
+	var t interface{ Timeout() bool }
+	return errors.As(err, &t) && t.Timeout()
+}
