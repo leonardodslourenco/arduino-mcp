@@ -1,0 +1,18 @@
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x1 (POWERON),boot:0x8 (SPI_FAST_FLASH_BOOT)
+Guru Meditation Error: Core  1 panic'ed (StoreProhibited). Exception was unhandled.
+
+Core  1 register dump:
+PC      : 0x42004568  PS      : 0x00060230  A0      : 0x82004890  A1      : 0x3fcebb10
+A2      : 0x00000000  A3      : 0x00000004  A4      : 0x3fc91234  A5      : 0x00000001
+A6      : 0x00000000  A7      : 0x00000000  A8      : 0x82004500  A9      : 0x3fcebae0
+A10     : 0x00000000  A11     : 0x00000010  A12     : 0x3fcebb40  A13     : 0x00000000
+A14     : 0x00000000  A15     : 0x00000000  SAR     : 0x00000004  EXCCAUSE: 0x0000001d
+EXCVADDR: 0x00000008  LBEG    : 0x400556d5  LEND    : 0x400556e5  LCOUNT  : 0xffffffff
+
+Backtrace: 0x42004565:0x3fcebb10 0x4200488d:0x3fcebb30 0x42005110:0x3fcebb50 |<-CORRUPTED
+
+ELF file SHA256: aabbccddeeff0011
+
+Rebooting...

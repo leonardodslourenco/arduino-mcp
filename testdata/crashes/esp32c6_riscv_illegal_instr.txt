@@ -1,0 +1,14 @@
+ESP-ROM:esp32c6-20220919
+Build:Sep 19 2022
+Guru Meditation Error: Core  0 panic'ed (Illegal instruction). Exception was unhandled.
+
+Core  0 register dump:
+MEPC    : 0x4200a102  RA      : 0x40801234  SP      : 0x40812000  GP      : 0x4080f000
+MCAUSE  : 0x00000002  MTVAL   : 0x00000000
+
+Stack memory:
+40812000: 4200a206 40802400 40380100 40001236 4200b001 4200b004 00000000 40880000
+
+ELF file SHA256: fedcba9876543210
+
+Rebooting...

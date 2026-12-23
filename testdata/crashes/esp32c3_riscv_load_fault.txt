@@ -1,0 +1,17 @@
+ESP-ROM:esp32c3-api1-20210207
+Build:Feb  7 2021
+Guru Meditation Error: Core  0 panic'ed (Load access fault). Exception was unhandled.
+
+Core  0 register dump:
+MEPC    : 0x42001236  RA      : 0x42001402  SP      : 0x3fc95500  GP      : 0x3fc8e000
+TP      : 0x3fc88a80  T0      : 0x4005890e  T1      : 0x0000000f  T2      : 0x00000000
+S0/FP   : 0x00000001  S1      : 0x3fc95540  A0      : 0x00000000  A1      : 0x00000010
+MCAUSE  : 0x00000005  MTVAL   : 0x0000000c
+
+Stack memory:
+3fc95500: 0x00000000 0x3fc95540 0x420018a2 0xdeadbeef 0x40380102 0x00000001 0x42001236 0x3fc90000
+3fc95520: 0x40001234 0x420018a3 0x42002010 0x00000000 0x4037c000 0x403e0000 0x42003040 0x00000000
+
+ELF file SHA256: 0123456789abcdef
+
+Rebooting...

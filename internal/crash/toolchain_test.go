@@ -1,0 +1,254 @@
+package crash
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+)
+
+func createFakeToolchainBin(t *testing.T, path string, mode os.FileMode) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte("fake"), mode); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+func TestCompareToolchainVersions_OrderingAndTransitivity(t *testing.T) {
+	ordered := []string{
+		"1.0.0-dev",
+		"1.0.0-alpha",
+		"1.0.0-alpha.1",
+		"1.0.0-beta",
+		"1.0.0-rc1",
+		"1.0.0-rc2",
+		"1.0.0",
+		"1.0.0-patch1",
+		"1.0.1",
+		"8.4.0+2021r2-patch3",
+		"8.4.0+2021r2-patch5",
+		"12.2.0_20230208",
+		"13.2.0_20240530",
+		"14.2.0_20241119",
+		"99999999999999999999999999999",
+		"100000000000000000000000000000",
+	}
+
+	for i := 0; i < len(ordered); i++ {
+		if got := CompareToolchainVersions(ordered[i], ordered[i]); got != 0 {
+			t.Fatalf("Compare(%q, %q) = %d, want 0", ordered[i], ordered[i], got)
+		}
+		for j := i + 1; j < len(ordered); j++ {
+			ab := CompareToolchainVersions(ordered[i], ordered[j])
+			ba := CompareToolchainVersions(ordered[j], ordered[i])
+			if ab >= 0 {
+				t.Errorf("Compare(%q, %q) = %d, want < 0", ordered[i], ordered[j], ab)
+			}
+			if ba <= 0 {
+				t.Errorf("Compare(%q, %q) = %d, want > 0", ordered[j], ordered[i], ba)
+			}
+		}
+	}
+
+	// Exhaustive transitivity check on a mixed set including edge tokens.
+	pool := []string{
+		"1.0.0-dev", "1.0.0-alpha", "1.0.0-beta", "1.0.0-rc", "1.0.0",
+		"1.0.0-esp", "1.0.0-gcc", "1.0.0-patch1", "1.0.0-r2", "1.0.0.1",
+		"1.0.0+01", "1.0.0+1", "1.2", "1.2.0", "12.2.0_20230208", "8.4.0+2021r2-patch5",
+	}
+	for _, a := range pool {
+		for _, b := range pool {
+			ab := CompareToolchainVersions(a, b)
+			ba := CompareToolchainVersions(b, a)
+			if ab == 0 && ba != 0 || ab < 0 && ba <= 0 || ab > 0 && ba >= 0 {
+				t.Fatalf("antisymmetry violated for (%q, %q): ab=%d ba=%d", a, b, ab, ba)
+			}
+			for _, c := range pool {
+				bc := CompareToolchainVersions(b, c)
+				ac := CompareToolchainVersions(a, c)
+				if ab < 0 && bc < 0 && ac >= 0 {
+					t.Fatalf("transitivity violated: %q < %q < %q, but ac=%d", a, b, c, ac)
+				}
+				if ab == 0 && bc == 0 && ac != 0 {
+					t.Fatalf("equivalence transitivity violated: %q == %q == %q, but ac=%d", a, b, c, ac)
+				}
+			}
+		}
+	}
+}
+
+func TestPackageToolchainResolver_PrecedenceAndVersions(t *testing.T) {
+	dataDir := t.TempDir()
+	pkgRoot := filepath.Join(dataDir, "packages")
+	ext := exeSuffix()
+
+	// Create Core 2.x and Core 3.x Xtensa side-by-side with multiple versions.
+	createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "xtensa-esp32-elf-gcc", "gcc8_4_0-esp-2021r2-patch5", "bin", "xtensa-esp32-elf-addr2line"+ext), 0o755)
+	oldX32 := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "esp-x32", "2302", "bin", "xtensa-esp-elf-addr2line"+ext), 0o755)
+	newX32 := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "esp-x32", "2411", "bin", "xtensa-esp-elf-addr2line"+ext), 0o755)
+	_ = oldX32
+
+	// Create Core 2.x and Core 3.x RISC-V side-by-side.
+	createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "riscv32-esp-elf-gcc", "8.4.0+2021r2-patch5", "bin", "riscv32-esp-elf-addr2line"+ext), 0o755)
+	newRV32 := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "esp-rv32", "2411", "bin", "riscv32-esp-elf-addr2line"+ext), 0o755)
+
+	// Create ESP8266.
+	createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp8266", "tools", "xtensa-lx106-elf-gcc", "3.1.0-gcc10.3-e5f9fec", "bin", "xtensa-lx106-elf-addr2line"+ext), 0o755)
+	new8266 := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp8266", "tools", "xtensa-lx106-elf-gcc", "3.2.0-gcc12.2-abcdef0", "bin", "xtensa-lx106-elf-addr2line"+ext), 0o755)
+
+	// Create a manifest-referenced compiler dir inside packages/ to verify Priority 1.
+	manifestBin := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "esp-x32", "2302-custom", "bin", "xtensa-esp-elf-addr2line"+ext), 0o755)
+
+	resolver := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
+		return dataDir, nil
+	}))
+
+	// Priority 1: manifest_compiler_path inside packages/.
+	res, err := resolver.Resolve(context.Background(), ToolchainRequest{
+		Arch:         domain.ArchESP32Xtensa,
+		ChipHint:     "esp32",
+		CompilerPath: filepath.Dir(manifestBin),
+	})
+	if err != nil {
+		t.Fatalf("Resolve(manifest) error = %v", err)
+	}
+	if res.Source != "manifest_compiler_path" || res.Addr2LinePath != manifestBin {
+		t.Fatalf("manifest resolution = (%q, %q), want (manifest_compiler_path, %q)", res.Source, res.Addr2LinePath, manifestBin)
+	}
+
+	// Priority 1 escaped outside packages/ MUST be skipped to Priority 2.
+	outsideDir := t.TempDir()
+	createFakeToolchainBin(t, filepath.Join(outsideDir, "xtensa-esp-elf-addr2line"+ext), 0o755)
+	res, err = resolver.Resolve(context.Background(), ToolchainRequest{
+		Arch:         domain.ArchESP32Xtensa,
+		ChipHint:     "esp32",
+		CompilerPath: outsideDir,
+	})
+	if err != nil {
+		t.Fatalf("Resolve(escaped manifest) error = %v", err)
+	}
+	if res.Source != "esp32_core3_x32" || res.Addr2LinePath != newX32 || res.Version != "2411" {
+		t.Fatalf("escaped fallback = %+v, want esp32_core3_x32 %q v2411", res, newX32)
+	}
+
+	// RISC-V Core 3.x wins over Core 2.x.
+	res, err = resolver.Resolve(context.Background(), ToolchainRequest{
+		Arch:     domain.ArchESP32RISCV,
+		ChipHint: "esp32c3",
+	})
+	if err != nil {
+		t.Fatalf("Resolve(riscv) error = %v", err)
+	}
+	if res.Source != "esp32_core3_rv32" || res.Addr2LinePath != newRV32 {
+		t.Fatalf("riscv resolution = %+v, want esp32_core3_rv32 %q", res, newRV32)
+	}
+
+	// ESP8266 selects highest natural version.
+	res, err = resolver.Resolve(context.Background(), ToolchainRequest{
+		Arch: domain.ArchESP8266Xtensa,
+	})
+	if err != nil {
+		t.Fatalf("Resolve(esp8266) error = %v", err)
+	}
+	if res.Source != "esp8266_lx106" || res.Addr2LinePath != new8266 {
+		t.Fatalf("esp8266 resolution = %+v, want esp8266_lx106 %q", res, new8266)
+	}
+}
+
+func TestPackageToolchainResolver_Core2FallbacksAndChipSpecific(t *testing.T) {
+	dataDir := t.TempDir()
+	pkgRoot := filepath.Join(dataDir, "packages")
+	ext := exeSuffix()
+
+	s3Bin := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "xtensa-esp32s3-elf-gcc", "8.4.0+2021r2-patch3", "bin", "xtensa-esp32s3-elf-addr2line"+ext), 0o755)
+	s3New := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "xtensa-esp32s3-elf-gcc", "8.4.0+2021r2-patch5", "bin", "xtensa-esp32s3-elf-addr2line"+ext), 0o755)
+	rv2Bin := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "riscv32-esp-elf-gcc", "12.2.0_20230208", "bin", "riscv32-esp-elf-addr2line"+ext), 0o755)
+	_ = s3Bin
+
+	resolver := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
+		return dataDir, nil
+	}))
+
+	res, err := resolver.Resolve(context.Background(), ToolchainRequest{Arch: domain.ArchESP32Xtensa, ChipHint: "esp32s3"})
+	if err != nil {
+		t.Fatalf("Resolve(core2 xtensa) error = %v", err)
+	}
+	if res.Source != "esp32_core2_xtensa" || res.Addr2LinePath != s3New {
+		t.Fatalf("core2 xtensa = %+v, want %q", res, s3New)
+	}
+
+	res, err = resolver.Resolve(context.Background(), ToolchainRequest{Arch: domain.ArchESP32RISCV, ChipHint: "esp32c6"})
+	if err != nil {
+		t.Fatalf("Resolve(core2 riscv) error = %v", err)
+	}
+	if res.Source != "esp32_core2_riscv" || res.Addr2LinePath != rv2Bin {
+		t.Fatalf("core2 riscv = %+v, want %q", res, rv2Bin)
+	}
+
+	// Non-executable file ignored on Unix.
+	if runtime.GOOS != "windows" {
+		unixDataDir := t.TempDir()
+		nonExec := createFakeToolchainBin(t, filepath.Join(unixDataDir, "packages", "esp32", "tools", "esp-rv32", "9999", "bin", "riscv32-esp-elf-addr2line"), 0o644)
+		_ = nonExec
+		unixRes := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
+			return unixDataDir, nil
+		}))
+		_, err := unixRes.Resolve(context.Background(), ToolchainRequest{Arch: domain.ArchESP32RISCV})
+		if !domain.IsCode(err, domain.ErrToolchainNotFound) {
+			t.Fatalf("non-exec err = %v, want ErrToolchainNotFound", err)
+		}
+	}
+}
+
+func TestPackageToolchainResolver_ErrorsAndCancellation(t *testing.T) {
+	// Missing packages dir -> ErrToolchainNotFound (NOT ErrValidation), with actionable hint & details.
+	emptyDataDir := t.TempDir()
+	resolver := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
+		return emptyDataDir, nil
+	}))
+	_, err := resolver.Resolve(context.Background(), ToolchainRequest{Arch: domain.ArchESP32Xtensa})
+	docErr, ok := domain.AsDoctorError(err)
+	if !ok || docErr.Code != domain.ErrToolchainNotFound {
+		t.Fatalf("missing packages err = %v, want ErrToolchainNotFound", err)
+	}
+	if !strings.Contains(docErr.Hint, "arduino-cli core install") {
+		t.Fatalf("expected core install hint, got %q", docErr.Hint)
+	}
+	if docErr.Details["packages_root"] == "" {
+		t.Fatalf("expected packages_root in Details, got %v", docErr.Details)
+	}
+
+	// Canceled ctx must NOT fall back to OS default.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	providerCalled := false
+	resolver2 := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
+		providerCalled = true
+		return emptyDataDir, nil
+	}))
+	_, err = resolver2.Resolve(canceledCtx, ToolchainRequest{Arch: domain.ArchESP32Xtensa})
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx err = %v, want context.Canceled", err)
+	}
+	if providerCalled {
+		t.Fatalf("provider should not be called when ctx is already canceled")
+	}
+
+	// Provider returning context.Canceled must propagate instead of OS fallback.
+	resolver3 := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
+		return "", context.Canceled
+	}))
+	_, err = resolver3.Resolve(context.Background(), ToolchainRequest{Arch: domain.ArchESP32Xtensa})
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("provider cancel err = %v, want context.Canceled", err)
+	}
+}

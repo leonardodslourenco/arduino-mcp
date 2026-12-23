@@ -1,0 +1,18 @@
+[32mI (120) boot: ESP-IDF v5.1.2[0m
+[APP] Reading sensor value: 42
+Guru Meditation Error: Core  0 panic'ed (IllegalInstruction). Exception was unhandled.
+Backtrace: 0x400d1111:0x3ffb1000 0x400d1122:0x3ffb1020
+Rebooting...
+ets Jul 29 2019 12:21:46
+rst:0xc (SW_CPU_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+[APP] Boot #2 complete
+Brownout detector was triggered
+ets Jul 29 2019 12:21:46
+rst:0xf (BROWNOUT_RST),boot:0x13 (SPI_FAST_FLASH_BOOT)
+[APP] Boot #3 running...
+[31mGuru Meditation Error: Core  1 panic'ed (LoadProhibited). Exception was unhandled.[0m
+Core  1 register dump:
+PC      : 0x400d9999  PS      : 0x00060030  A0      : 0x800d8888  A1      : 0x3ffb2000
+EXCVADDR: 0x00000000
+Backtrace: 0x400d9999:0x3ffb2000 0x400d8885:0x3ffb2020
+Rebooting...

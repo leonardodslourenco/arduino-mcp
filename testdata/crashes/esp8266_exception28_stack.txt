@@ -1,0 +1,10 @@
+Exception (28):
+epc1=0x40201235 epc2=0x00000000 epc3=0x00000000 excvaddr=0x00000010 depc=0x00000000
+
+>>>stack>>>
+ctx: cont
+sp: 3ffffea0 end: 3fffffc0 offset: 0190
+3ffffea0:  40201567 3ffee600 40100401 00000001
+3ffffeb0:  4020189a 40001203 3ffffed0 40201567
+3ffffec0:  40300000 00000000 40201abc 40110000
+<<<stack<<<

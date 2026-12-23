@@ -1,0 +1,11 @@
+Guru Meditation Error: Core  1 panic'ed (Interrupt wdt timeout on CPU1).
+
+Core  1 register dump:
+PC      : 0x40083456  PS      : 0x00060034  A0      : 0x800d2100  A1      : 0x3ffb8010
+A2      : 0x00000001  A3      : 0x3ffb8040  EXCVADDR: 0x00000000
+
+Backtrace: 0x40083453:0x3ffb8010 0x400d20fd:0x3ffb8030
+
+ELF file SHA256: 1122334455667788
+
+Rebooting...

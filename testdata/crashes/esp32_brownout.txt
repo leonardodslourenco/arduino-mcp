@@ -1,0 +1,5 @@
+[INFO] Starting WiFi...
+Brownout detector was triggered
+
+ets Jul 29 2019 12:21:46
+rst:0xf (BROWNOUT_RST),boot:0x13 (SPI_FAST_FLASH_BOOT)

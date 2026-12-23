@@ -1,0 +1,15 @@
+E (15234) task_wdt: Task watchdog got triggered. The following tasks/users did not reset the watchdog in time:
+E (15234) task_wdt:  - IDLE0 (CPU 0)
+E (15234) task_wdt:  - loopTask (CPU 1)
+E (15234) task_wdt: Tasks currently running:
+E (15234) task_wdt: CPU 0: sensorTask
+E (15234) task_wdt: CPU 1: networkTask
+E (15234) task_wdt: Aborting.
+
+abort() was called at PC 0x400d5500 on core 0
+
+Backtrace: 0x400d5500:0x3ffb2100 0x400d5612:0x3ffb2120 0x40089012:0x3ffb2140
+
+ELF file SHA256: 9988776655443322
+
+Rebooting...
