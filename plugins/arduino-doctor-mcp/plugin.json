@@ -1,0 +1,17 @@
+{
+  "name": "arduino-doctor-mcp",
+  "displayName": "Arduino Doctor MCP",
+  "description": "Diagnose Arduino builds, Flash/RAM usage, exclusive serial sessions, and ESP32/ESP8266 crash backtraces via arduino-cli.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Leonardo Lourenço"
+  },
+  "homepage": "https://github.com/leonardodslourenco/arduino-mcp",
+  "repository": "https://github.com/leonardodslourenco/arduino-mcp",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check my local arduino-cli environment, detected boards, and ESP addr2line toolchains.",
+    "Compile my sketch, check Flash and RAM usage deltas, and safely upload while managing the serial monitor.",
+    "Diagnose my serial port for boot loops, wrong baud rate, or decode the latest ESP32/ESP8266 crash backtrace."
+  ]
+}

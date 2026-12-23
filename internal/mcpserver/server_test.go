@@ -1,0 +1,364 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/memreport"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/serialmon"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/service"
+)
+
+type fakeService struct {
+	envFn     func(context.Context, service.EnvironmentCheckInput) (*service.EnvironmentCheckOutput, error)
+	boardsFn  func(context.Context, service.BoardListInput) (*service.BoardListOutput, error)
+	compileFn func(context.Context, service.CompileInput) (*service.CompileOutput, error)
+	uploadFn  func(context.Context, service.UploadInput) (*service.UploadOutput, error)
+	startFn   func(context.Context, service.SerialStartInput) (*service.SerialStatusOutput, error)
+	readFn    func(context.Context, service.SerialReadInput) (*service.SerialReadOutput, error)
+	stopFn    func(context.Context, service.SerialStopInput) (*service.SerialStatusOutput, error)
+	diagFn    func(context.Context, service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error)
+	crashFn   func(context.Context, service.CrashDecodeInput) (*service.CrashDecodeOutput, error)
+	memFn     func(context.Context, service.MemoryReportInput) (*service.MemoryReportOutput, error)
+}
+
+func (f *fakeService) DoctorEnvironmentCheck(ctx context.Context, in service.EnvironmentCheckInput) (*service.EnvironmentCheckOutput, error) {
+	if f.envFn != nil {
+		return f.envFn(ctx, in)
+	}
+	return &service.EnvironmentCheckOutput{OK: true, CLIBinary: "arduino-cli", CLIVersion: "1.1.1"}, nil
+}
+func (f *fakeService) BoardList(ctx context.Context, in service.BoardListInput) (*service.BoardListOutput, error) {
+	if f.boardsFn != nil {
+		return f.boardsFn(ctx, in)
+	}
+	return &service.BoardListOutput{}, nil
+}
+func (f *fakeService) SketchCompile(ctx context.Context, in service.CompileInput) (*service.CompileOutput, error) {
+	if f.compileFn != nil {
+		return f.compileFn(ctx, in)
+	}
+	return &service.CompileOutput{Success: true, FQBN: in.FQBN}, nil
+}
+func (f *fakeService) SketchUpload(ctx context.Context, in service.UploadInput) (*service.UploadOutput, error) {
+	if f.uploadFn != nil {
+		return f.uploadFn(ctx, in)
+	}
+	return &service.UploadOutput{Success: true, FQBN: in.FQBN, Port: in.Port, FinalPortState: domain.PortStateClosed}, nil
+}
+func (f *fakeService) SerialMonitorStart(ctx context.Context, in service.SerialStartInput) (*service.SerialStatusOutput, error) {
+	if f.startFn != nil {
+		return f.startFn(ctx, in)
+	}
+	return &service.SerialStatusOutput{PortStatus: serialmon.PortStatus{Port: in.Port, State: domain.PortStateMonitoring}}, nil
+}
+func (f *fakeService) SerialMonitorRead(ctx context.Context, in service.SerialReadInput) (*service.SerialReadOutput, error) {
+	if f.readFn != nil {
+		return f.readFn(ctx, in)
+	}
+	return &service.SerialReadOutput{Port: in.Port}, nil
+}
+func (f *fakeService) SerialMonitorStop(ctx context.Context, in service.SerialStopInput) (*service.SerialStatusOutput, error) {
+	if f.stopFn != nil {
+		return f.stopFn(ctx, in)
+	}
+	return &service.SerialStatusOutput{PortStatus: serialmon.PortStatus{Port: in.Port, State: domain.PortStateClosed}}, nil
+}
+func (f *fakeService) SerialDiagnose(ctx context.Context, in service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error) {
+	if f.diagFn != nil {
+		return f.diagFn(ctx, in)
+	}
+	return &serialmon.DiagnoseReport{Port: in.Port, State: domain.PortStateClosed}, nil
+}
+func (f *fakeService) CrashDecode(ctx context.Context, in service.CrashDecodeInput) (*service.CrashDecodeOutput, error) {
+	if f.crashFn != nil {
+		return f.crashFn(ctx, in)
+	}
+	return &service.CrashDecodeOutput{Source: "raw"}, nil
+}
+func (f *fakeService) MemoryReport(ctx context.Context, in service.MemoryReportInput) (*service.MemoryReportOutput, error) {
+	if f.memFn != nil {
+		return f.memFn(ctx, in)
+	}
+	return &service.MemoryReportOutput{
+		Snapshot: &memreport.Snapshot{SchemaVersion: 1, OverallStatus: memreport.StatusOK},
+	}, nil
+}
+
+type teeWriteCloser struct {
+	io.WriteCloser
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (t *teeWriteCloser) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	_, _ = t.buf.Write(p)
+	t.mu.Unlock()
+	return t.WriteCloser.Write(p)
+}
+
+func (t *teeWriteCloser) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.buf.String()
+}
+
+func TestServer_ProtocolToolsErrorsAndIsolation(t *testing.T) {
+	// Capture os.Stdout and swap to stderr-equivalent buffer just like main.go.
+	origStdout := os.Stdout
+	var fakeStderr bytes.Buffer
+	rErr, wErr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderrDone sync.WaitGroup
+	stderrDone.Add(1)
+	go func() {
+		defer stderrDone.Done()
+		_, _ = io.Copy(&fakeStderr, rErr)
+	}()
+	os.Stdout = wErr
+	t.Cleanup(func() {
+		os.Stdout = origStdout
+		_ = wErr.Close()
+		stderrDone.Wait()
+		_ = rErr.Close()
+	})
+
+	logger := slog.New(slog.NewJSONHandler(wErr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	svc := &fakeService{
+		compileFn: func(context.Context, service.CompileInput) (*service.CompileOutput, error) {
+			return nil, domain.NewError(domain.ErrStaleELF, "elf is outdated", "Recompile via sketch_compile.")
+		},
+		crashFn: func(context.Context, service.CrashDecodeInput) (*service.CrashDecodeOutput, error) {
+			return nil, errors.New("super secret internal stack trace")
+		},
+	}
+
+	var shutdownCalls atomic.Int32
+	var shutdownHadDeadline atomic.Bool
+	srv, err := New(svc, Options{
+		Version: "0.1.0-test",
+		Logger:  logger,
+		OnShutdown: func(ctx context.Context) error {
+			shutdownCalls.Add(1)
+			if _, ok := ctx.Deadline(); ok && ctx.Err() == nil {
+				shutdownHadDeadline.Store(true)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	capturedOut := &teeWriteCloser{WriteCloser: s2cW}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- srv.Run(ctx, &mcp.IOTransport{Reader: c2sR, Writer: capturedOut})
+	}()
+
+	// Fire noisy logs and fmt.Println concurrently after stdout swap.
+	logDone := make(chan struct{})
+	go func() {
+		defer close(logDone)
+		for i := 0; i < 20; i++ {
+			logger.Debug("debug noise", "iter", i)
+			logger.Error("error noise", "iter", i)
+			fmt.Println("STDOUT_GUARD_NOISE", i)
+		}
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: s2cR, Writer: c2sW}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect() error = %v", err)
+	}
+
+	// 1. Verify exact 10 registered tool names.
+	listRes, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools() error = %v", err)
+	}
+	gotNames := make([]string, 0, len(listRes.Tools))
+	for _, tool := range listRes.Tools {
+		gotNames = append(gotNames, tool.Name)
+	}
+	sort.Strings(gotNames)
+	wantNames := []string{
+		"board_list",
+		"crash_decode",
+		"doctor_environment_check",
+		"memory_report",
+		"serial_diagnose",
+		"serial_monitor_read",
+		"serial_monitor_start",
+		"serial_monitor_stop",
+		"sketch_compile",
+		"sketch_upload",
+	}
+	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("tools = %v, want %v", gotNames, wantNames)
+	}
+
+	// 2. Call success tool.
+	okRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "doctor_environment_check",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(doctor_environment_check) error = %v", err)
+	}
+	if okRes.IsError || len(okRes.Content) == 0 {
+		t.Fatalf("expected success result, got %+v", okRes)
+	}
+
+	// 3. Call DoctorError tool -> IsError: true with structured DoctorError JSON.
+	docErrRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sketch_compile",
+		Arguments: map[string]any{
+			"sketch_path": "blink",
+			"fqbn":        "esp32:esp32:esp32",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(sketch_compile) protocol error = %v", err)
+	}
+	if !docErrRes.IsError || len(docErrRes.Content) == 0 {
+		t.Fatalf("expected IsError=true result, got %+v", docErrRes)
+	}
+	tc, ok := docErrRes.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected TextContent, got %T", docErrRes.Content[0])
+	}
+	var parsedErr domain.DoctorError
+	if err := json.Unmarshal([]byte(tc.Text), &parsedErr); err != nil {
+		t.Fatalf("failed to parse DoctorError JSON %q: %v", tc.Text, err)
+	}
+	if parsedErr.Code != domain.ErrStaleELF {
+		t.Fatalf("DoctorError.Code = %q, want %q", parsedErr.Code, domain.ErrStaleELF)
+	}
+
+	// 4. Call unexpected error tool -> sanitized INTERNAL_ERROR JSON (no secret leaked).
+	intErrRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "crash_decode",
+		Arguments: map[string]any{
+			"sketch_path": "blink",
+			"crash_log":   "Guru Meditation Error",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(crash_decode) protocol error = %v", err)
+	}
+	if !intErrRes.IsError || len(intErrRes.Content) == 0 {
+		t.Fatalf("expected IsError=true for unexpected error, got %+v", intErrRes)
+	}
+	tc2 := intErrRes.Content[0].(*mcp.TextContent)
+	if strings.Contains(tc2.Text, "super secret internal stack trace") {
+		t.Fatalf("internal error text leaked to MCP client: %s", tc2.Text)
+	}
+	var parsedInt domain.DoctorError
+	if err := json.Unmarshal([]byte(tc2.Text), &parsedInt); err != nil {
+		t.Fatalf("failed to parse sanitized DoctorError JSON %q: %v", tc2.Text, err)
+	}
+	if parsedInt.Code != domain.ErrInternal {
+		t.Fatalf("sanitized code = %q, want %q", parsedInt.Code, domain.ErrInternal)
+	}
+
+	<-logDone
+	_ = session.Close()
+	_ = c2sW.Close()
+
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down on EOF")
+	}
+
+	// Verify OnShutdown called once with live deadline context.
+	if shutdownCalls.Load() != 1 {
+		t.Fatalf("OnShutdown calls = %d, want 1", shutdownCalls.Load())
+	}
+	if !shutdownHadDeadline.Load() {
+		t.Fatalf("OnShutdown context did not have a live deadline")
+	}
+
+	// Verify every non-empty line written to captured MCP stdout is valid JSON-RPC.
+	lines := strings.Split(strings.TrimSpace(capturedOut.String()), "\n")
+	if len(lines) == 0 {
+		t.Fatal("expected JSON-RPC output on MCP stdout")
+	}
+	for i, line := range lines {
+		if strings.Contains(line, "STDOUT_GUARD_NOISE") || strings.Contains(line, "debug noise") {
+			t.Fatalf("non-JSON-RPC noise leaked onto MCP stdout line %d: %s", i, line)
+		}
+		var frame map[string]any
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatalf("line %d on MCP stdout is not valid JSON: %q (%v)", i, line, err)
+		}
+		if frame["jsonrpc"] != "2.0" {
+			t.Fatalf("line %d missing jsonrpc=2.0: %q", i, line)
+		}
+	}
+}
+
+func TestServer_OnShutdownOnContextCancel(t *testing.T) {
+	var calls atomic.Int32
+	var hadLiveDeadline atomic.Bool
+	srv, err := New(&fakeService{}, Options{
+		OnShutdown: func(ctx context.Context) error {
+			calls.Add(1)
+			if _, ok := ctx.Deadline(); ok && ctx.Err() == nil {
+				hadLiveDeadline.Store(true)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	defer c2sW.Close()
+	defer s2cR.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Run(ctx, &mcp.IOTransport{Reader: c2sR, Writer: s2cW})
+	}()
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not exit on context cancel")
+	}
+	if calls.Load() != 1 || !hadLiveDeadline.Load() {
+		t.Fatalf("OnShutdown calls=%d hadLiveDeadline=%v, want 1/true", calls.Load(), hadLiveDeadline.Load())
+	}
+}
