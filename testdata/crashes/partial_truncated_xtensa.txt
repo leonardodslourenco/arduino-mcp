@@ -1,0 +1,5 @@
+Guru Meditation Error: Core  0 panic'ed (LoadProhibited). Exception was unhandled.
+
+Core  0 register dump:
+PC      : 0x400d7777  PS      : 0x00060b30  A0      : 0x800d7888  A1      : 0x3ffb2220
+EXCVADDR: 0x00000020

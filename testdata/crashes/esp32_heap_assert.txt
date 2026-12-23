@@ -1,0 +1,9 @@
+CORRUPT HEAP: Bad head at 0x3ffb5000. Expected 0xabba1234 got 0xdeadbeef
+
+assert failed: multi_heap_assert heap_tlsf.c:104 (head->next != NULL)
+
+Backtrace: 0x40082222:0x3ffb4100 0x40083333:0x3ffb4120 0x400d4444:0x3ffb4140
+
+ELF file SHA256: 5566778899aabbcc
+
+Rebooting...
