@@ -1,0 +1,27 @@
+{
+  "compiler_out": "Sketch uses 274821 bytes (20%) of program storage space. Maximum is 1310720 bytes.\nGlobal variables use 21168 bytes (6%) of dynamic memory, leaving 306512 bytes for local variables. Maximum is 327680 bytes.\n",
+  "compiler_err": "",
+  "builder_result": {
+    "build_path": "C:\\workspace\\.arduino-doctor\\build\\1234567890abcdef",
+    "used_libraries": [],
+    "executable_sections_size": [
+      {
+        "name": "text",
+        "size": 274821,
+        "max_size": 1310720
+      },
+      {
+        "name": "data",
+        "size": 21168,
+        "max_size": 327680
+      }
+    ],
+    "build_properties": [
+      "build.arch=ESP32",
+      "build.fqbn=esp32:esp32:esp32s3",
+      "compiler.path=C:\\Users\\dev\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp-x32\\2302\\bin\\",
+      "runtime.tools.esp-x32.path=C:\\Users\\dev\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp-x32\\2302"
+    ]
+  },
+  "success": true
+}

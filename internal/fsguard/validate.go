@@ -1,0 +1,127 @@
+package fsguard
+
+import (
+	"fmt"
+	"path"
+	"regexp"
+	"runtime"
+	"strings"
+
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+)
+
+const maxFQBNLength = 256
+
+var (
+	fqbnRegex    = regexp.MustCompile(`^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+(:[a-zA-Z0-9_=-]+(,[a-zA-Z0-9_=-]+)*)?$`)
+	winPortRegex = regexp.MustCompile(`^(?i)(\\\\\.\\)?COM([1-9][0-9]{0,2})$`)
+	unixPortRe   = regexp.MustCompile(`^/dev/(tty(USB|ACM|AMA|S)[0-9]+|tty\.[A-Za-z0-9._-]+|cu\.[A-Za-z0-9._-]+)$`)
+	hexAddrRegex = regexp.MustCompile(`^0x[0-9a-fA-F]{8}$`)
+)
+
+// ValidateFQBN validates an Arduino Fully Qualified Board Name against the
+// strict vendor:arch:board[:options] allowlist.
+func ValidateFQBN(fqbn string) error {
+	if fqbn == "" {
+		return domain.NewError(
+			domain.ErrValidation,
+			"FQBN must not be empty",
+			"Provide a valid FQBN such as esp32:esp32:esp32 or arduino:avr:uno.",
+		)
+	}
+	if len(fqbn) > maxFQBNLength {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("FQBN exceeds maximum length of %d characters", maxFQBNLength),
+			"Verify the board FQBN and option list.",
+		)
+	}
+	if strings.HasPrefix(fqbn, "-") {
+		return domain.NewError(
+			domain.ErrValidation,
+			"FQBN must not start with '-'",
+			"Provide a valid FQBN in vendor:arch:board[:options] format.",
+		)
+	}
+	if hasControlOrWhitespace(fqbn) || !fqbnRegex.MatchString(fqbn) {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("invalid FQBN %q", fqbn),
+			"FQBN must match vendor:arch:board[:key=val,...] with no whitespace or shell characters.",
+		)
+	}
+	return nil
+}
+
+// ValidatePort validates a serial port identifier for the current operating system.
+func ValidatePort(port string) error {
+	return ValidatePortForOS(port, runtime.GOOS)
+}
+
+// ValidatePortForOS validates a serial port identifier for the specified GOOS.
+func ValidatePortForOS(port, goos string) error {
+	if port == "" || hasControlOrWhitespace(port) {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("invalid serial port %q", port),
+			"Provide a valid serial port name (e.g., COM5 on Windows or /dev/ttyUSB0 on Linux/macOS).",
+		)
+	}
+	if goos == "windows" {
+		if !winPortRegex.MatchString(port) {
+			return domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("invalid Windows serial port %q", port),
+				`Windows serial ports must match COM1..COM999 or \\.\COM1..\\.\COM999.`,
+			)
+		}
+		return nil
+	}
+	if strings.Contains(port, "..") || !unixPortRe.MatchString(port) {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("invalid Unix serial port %q", port),
+			"Unix serial ports must match /dev/ttyUSB*, /dev/ttyACM*, /dev/ttyAMA*, /dev/ttyS*, /dev/tty.*, or /dev/cu.*.",
+		)
+	}
+	return nil
+}
+
+// NormalizePortKey validates and canonicalizes a serial port key for the current OS.
+func NormalizePortKey(port string) (string, error) {
+	return NormalizePortKeyForOS(port, runtime.GOOS)
+}
+
+// NormalizePortKeyForOS validates and canonicalizes a serial port key for the specified GOOS.
+func NormalizePortKeyForOS(port, goos string) (string, error) {
+	if err := ValidatePortForOS(port, goos); err != nil {
+		return "", err
+	}
+	if goos == "windows" {
+		trimmed := strings.TrimPrefix(port, `\\.\`)
+		return strings.ToUpper(trimmed), nil
+	}
+	return path.Clean(port), nil
+}
+
+// ValidateHexAddr validates an 8-digit lowercase-prefixed hexadecimal address (0xXXXXXXXX).
+func ValidateHexAddr(addr string) error {
+	if !hexAddrRegex.MatchString(addr) {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("invalid hexadecimal address %q", addr),
+			"Addresses must be 8-digit hex values formatted as 0xXXXXXXXX.",
+		)
+	}
+	return nil
+}
+
+func hasControlOrWhitespace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
