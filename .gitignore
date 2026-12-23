@@ -16,6 +16,9 @@
 coverage.txt
 coverage.html
 
+# Arduino Doctor managed build cache
+.arduino-doctor/
+
 # OS artifacts
 .DS_Store
 Thumbs.db
@@ -36,6 +39,6 @@ tmp/
 
 # Internal agent workflow & governance (local only)
 .agents/
-AGENTS.md
+/AGENTS.md
 SPEC_CHECKLIST.md
 docs/adr/

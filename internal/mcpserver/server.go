@@ -1,0 +1,157 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/serialmon"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/service"
+)
+
+const (
+	serverName      = "arduino-doctor-mcp"
+	serverTitle     = "Arduino Doctor MCP"
+	defaultVersion  = "0.1.0"
+	shutdownTimeout = 5 * time.Second
+)
+
+// Service defines the typed application operations exposed as MCP tools.
+type Service interface {
+	DoctorEnvironmentCheck(ctx context.Context, in service.EnvironmentCheckInput) (*service.EnvironmentCheckOutput, error)
+	BoardList(ctx context.Context, in service.BoardListInput) (*service.BoardListOutput, error)
+	SketchCompile(ctx context.Context, in service.CompileInput) (*service.CompileOutput, error)
+	SketchUpload(ctx context.Context, in service.UploadInput) (*service.UploadOutput, error)
+	SerialMonitorStart(ctx context.Context, in service.SerialStartInput) (*service.SerialStatusOutput, error)
+	SerialMonitorRead(ctx context.Context, in service.SerialReadInput) (*service.SerialReadOutput, error)
+	SerialMonitorStop(ctx context.Context, in service.SerialStopInput) (*service.SerialStatusOutput, error)
+	SerialDiagnose(ctx context.Context, in service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error)
+	CrashDecode(ctx context.Context, in service.CrashDecodeInput) (*service.CrashDecodeOutput, error)
+	MemoryReport(ctx context.Context, in service.MemoryReportInput) (*service.MemoryReportOutput, error)
+}
+
+// Options configures an MCP Server instance.
+type Options struct {
+	Version    string
+	Logger     *slog.Logger
+	OnShutdown func(ctx context.Context) error
+}
+
+// Server wraps the official MCP Go SDK server and registers all arduino-doctor-mcp tools.
+type Server struct {
+	mcp        *mcp.Server
+	logger     *slog.Logger
+	onShutdown func(ctx context.Context) error
+}
+
+// New constructs a Server and registers all 10 typed MCP tools.
+func New(svc Service, opts Options) (*Server, error) {
+	if svc == nil {
+		return nil, domain.NewError(domain.ErrValidation, "service dependency is required", "")
+	}
+	version := strings.TrimSpace(opts.Version)
+	if version == "" {
+		version = defaultVersion
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	m := mcp.NewServer(&mcp.Implementation{
+		Name:    serverName,
+		Title:   serverTitle,
+		Version: version,
+	}, nil)
+
+	s := &Server{
+		mcp:        m,
+		logger:     logger,
+		onShutdown: opts.OnShutdown,
+	}
+
+	registerTool(s, "doctor_environment_check", "Check arduino-cli version, data directory, workspace confinement, active serial sessions, and addr2line toolchains.", svc.DoctorEnvironmentCheck)
+	registerTool(s, "board_list", "List connected boards/ports enriched with active serial monitor ownership state.", svc.BoardList)
+	registerTool(s, "sketch_compile", "Compile an Arduino sketch within the workspace, record its build manifest, and persist Flash/RAM usage.", svc.SketchCompile)
+	registerTool(s, "sketch_upload", "Upload firmware to a serial port with exclusive ownership coordination and optional post-upload monitor resume.", svc.SketchUpload)
+	registerTool(s, "serial_monitor_start", "Start exclusive background serial monitoring on a port using a bounded ring buffer.", svc.SerialMonitorStart)
+	registerTool(s, "serial_monitor_read", "Read buffered serial monitor entries with monotonic cursor metadata.", svc.SerialMonitorRead)
+	registerTool(s, "serial_monitor_stop", "Idempotently stop serial monitoring on a port and release its OS handle.", svc.SerialMonitorStop)
+	registerTool(s, "serial_diagnose", "Run boot-loop, wrong-baud, serial-silence, and crash-marker heuristics on a monitored port.", svc.SerialDiagnose)
+	registerTool(s, "crash_decode", "Parse and symbolicate ESP32/ESP8266 crash dumps from raw text or a monitored port buffer with ELF freshness checks.", svc.CrashDecode)
+	registerTool(s, "memory_report", "Return Flash/RAM usage, threshold status, and build-to-build deltas (cached or compiled on demand).", svc.MemoryReport)
+
+	return s, nil
+}
+
+// MCPServer returns the underlying official SDK server.
+func (s *Server) MCPServer() *mcp.Server {
+	return s.mcp
+}
+
+// Run serves MCP requests over transport until EOF, error, or context cancellation,
+// then runs OnShutdown with a bounded 5s cleanup context.
+func (s *Server) Run(ctx context.Context, transport mcp.Transport) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	defer func() {
+		if s.onShutdown == nil {
+			return
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := s.onShutdown(shutdownCtx); err != nil {
+			s.logger.Error("shutdown cleanup returned error", "error", err)
+		}
+	}()
+	return s.mcp.Run(ctx, transport)
+}
+
+func registerTool[In any, Out any](
+	s *Server,
+	name string,
+	description string,
+	fn func(context.Context, In) (Out, error),
+) {
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        name,
+		Description: description,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		out, err := fn(ctx, input)
+		if err != nil {
+			return s.toolErrorResult(name, err), nil, nil
+		}
+		return nil, out, nil
+	})
+}
+
+func (s *Server) toolErrorResult(toolName string, err error) *mcp.CallToolResult {
+	var docErr *domain.DoctorError
+	if extracted, ok := domain.AsDoctorError(err); ok {
+		docErr = extracted
+	} else {
+		s.logger.Error("unexpected tool error", "tool", toolName, "error", err)
+		docErr = domain.NewError(
+			domain.ErrInternal,
+			"an unexpected internal error occurred",
+			"Inspect server logs on stderr for diagnostic details.",
+		)
+	}
+
+	payload, marshalErr := json.Marshal(docErr)
+	if marshalErr != nil {
+		payload = []byte(`{"code":"INTERNAL_ERROR","message":"failed to serialize tool error"}`)
+	}
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: string(payload)},
+		},
+	}
+}
