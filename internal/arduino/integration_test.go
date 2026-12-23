@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/arduino"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/execx"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
+	"github.com/leonardodslourenco/arduino-mcp/internal/execx"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 func TestCLIAdapter_IntegrationRealCLI(t *testing.T) {

@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 var (
@@ -24,7 +24,7 @@ var (
 
 const (
 	// SnapshotFilename is the sidecar filename persisted inside build_path.
-	SnapshotFilename = ".arduino-doctor-memory.json"
+	SnapshotFilename = ".arduino-mcp-memory.json"
 	// SnapshotSchemaVersion is the supported memory snapshot schema version.
 	SnapshotSchemaVersion = 1
 	// DefaultWarnPct is the default utilization percentage warning threshold.
@@ -70,7 +70,7 @@ type Usage struct {
 	Source     string   `json:"source"`
 }
 
-// Snapshot is the structured memory report persisted at <build_path>/.arduino-doctor-memory.json.
+// Snapshot is the structured memory report persisted at <build_path>/.arduino-mcp-memory.json.
 type Snapshot struct {
 	SchemaVersion int           `json:"schema_version"`
 	FQBN          string        `json:"fqbn"`
@@ -314,7 +314,7 @@ func parseUsageRegex(re *regexp.Regexp, compilerOut string) (used, max int64, ok
 
 // ComputeAndPersist computes the memory snapshot, loads any previous snapshot inside
 // WorkspaceGuard to compute deltas (tolerating missing/corrupt/wrong-schema snapshots
-// with a warning), and atomically writes .arduino-doctor-memory.json.
+// with a warning), and atomically writes .arduino-mcp-memory.json.
 func (r *Reporter) ComputeAndPersist(req ComputeRequest) (*Snapshot, error) {
 	if r.workspace == nil {
 		return nil, domain.NewError(domain.ErrInternal, "workspace guard is not configured", "")
@@ -352,7 +352,7 @@ func (r *Reporter) ComputeAndPersist(req ComputeRequest) (*Snapshot, error) {
 	return snap, nil
 }
 
-// ReadCached reads a previously persisted .arduino-doctor-memory.json from WorkspaceGuard
+// ReadCached reads a previously persisted .arduino-mcp-memory.json from WorkspaceGuard
 // or an authorized ReadOnlyRootGuard extra root.
 func (r *Reporter) ReadCached(buildPath string) (*Snapshot, error) {
 	if r.workspace == nil {
@@ -432,14 +432,14 @@ func validateSnapshotPathEntry(snapPath string) (bool, error) {
 		return true, domain.NewError(
 			domain.ErrWorkspaceEscape,
 			fmt.Sprintf("memory snapshot path %q must not be a symlink or reparse point", snapPath),
-			"Remove the symlink or junction at .arduino-doctor-memory.json and recompile.",
+			"Remove the symlink or junction at .arduino-mcp-memory.json and recompile.",
 		)
 	}
 	if !mode.IsRegular() {
 		return true, domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("memory snapshot path %q is not a regular file", snapPath),
-			"Remove the non-regular entry at .arduino-doctor-memory.json and recompile.",
+			"Remove the non-regular entry at .arduino-mcp-memory.json and recompile.",
 		)
 	}
 	return true, nil
@@ -471,7 +471,7 @@ func readSnapshot(snapPath string) (*Snapshot, bool, error) {
 		return nil, false, domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("memory snapshot path %q is not a regular file", snapPath),
-			"Remove the non-regular entry at .arduino-doctor-memory.json and recompile.",
+			"Remove the non-regular entry at .arduino-mcp-memory.json and recompile.",
 		)
 	}
 
@@ -483,7 +483,7 @@ func readSnapshot(snapPath string) (*Snapshot, bool, error) {
 		return nil, false, domain.NewError(
 			domain.ErrParseJSON,
 			fmt.Sprintf("memory snapshot exceeds maximum allowed size of %d bytes", maxSnapshotBytes),
-			"Recompile via sketch_compile to regenerate .arduino-doctor-memory.json.",
+			"Recompile via sketch_compile to regenerate .arduino-mcp-memory.json.",
 		)
 	}
 
@@ -491,7 +491,7 @@ func readSnapshot(snapPath string) (*Snapshot, bool, error) {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return nil, false, domain.WrapError(
 			domain.ErrParseJSON,
-			"failed to parse .arduino-doctor-memory.json",
+			"failed to parse .arduino-mcp-memory.json",
 			"Recompile via sketch_compile to regenerate a clean memory snapshot.",
 			err,
 		)
@@ -500,7 +500,7 @@ func readSnapshot(snapPath string) (*Snapshot, bool, error) {
 		return nil, false, domain.NewError(
 			domain.ErrParseJSON,
 			fmt.Sprintf("unsupported memory snapshot schema_version %d", snap.SchemaVersion),
-			"Recompile via sketch_compile to regenerate .arduino-doctor-memory.json.",
+			"Recompile via sketch_compile to regenerate .arduino-mcp-memory.json.",
 		)
 	}
 	return &snap, true, nil
@@ -512,7 +512,7 @@ func writeSnapshotAtomic(buildAbs, snapPath string, snap *Snapshot) error {
 		return domain.NewError(
 			domain.ErrWorkspaceEscape,
 			fmt.Sprintf("refusing to write memory snapshot outside expected build path %q", expected),
-			"Ensure .arduino-doctor-memory.json is not redirected via symlink or reparse point.",
+			"Ensure .arduino-mcp-memory.json is not redirected via symlink or reparse point.",
 		)
 	}
 
@@ -529,7 +529,7 @@ func writeSnapshotAtomic(buildAbs, snapPath string, snap *Snapshot) error {
 		)
 	}
 
-	tmpFile, err := os.CreateTemp(buildAbs, ".arduino-doctor-memory-*.tmp")
+	tmpFile, err := os.CreateTemp(buildAbs, ".arduino-mcp-memory-*.tmp")
 	if err != nil {
 		return domain.WrapError(domain.ErrInternal, "failed to create temporary memory snapshot file", "", err)
 	}

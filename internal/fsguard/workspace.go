@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 // ResolveOpts configures existence and type checks performed by PathGuard.Resolve.
@@ -309,7 +309,7 @@ func (g *rootGuard) Rel(absPath string) (string, error) {
 }
 
 // DefaultBuildPath computes the deterministic workspace-confined managed build directory
-// for sketchAbsPath: <workspace>/.arduino-doctor/build/<sha256-prefix-16>.
+// for sketchAbsPath: <workspace>/.arduino-mcp/build/<sha256-prefix-16>.
 func DefaultBuildPath(guard PathGuard, sketchAbsPath string) (string, error) {
 	if guard == nil {
 		return "", domain.NewError(domain.ErrValidation, "path guard must not be nil", "")
@@ -321,11 +321,11 @@ func DefaultBuildPath(guard PathGuard, sketchAbsPath string) (string, error) {
 	normalized := filepath.ToSlash(filepath.Clean(rel))
 	sum := sha256.Sum256([]byte(normalized))
 	hashPrefix := hex.EncodeToString(sum[:])[:16]
-	return guard.Resolve(filepath.Join(".arduino-doctor", "build", hashPrefix), ResolveOpts{})
+	return guard.Resolve(filepath.Join(".arduino-mcp", "build", hashPrefix), ResolveOpts{})
 }
 
 // ParseExtraBuildRoots parses an OS path-list separated string (such as
-// ARDUINO_DOCTOR_EXTRA_BUILD_ROOTS) into deduplicated ReadOnlyRootGuard instances.
+// ARDUINO_MCP_EXTRA_BUILD_ROOTS) into deduplicated ReadOnlyRootGuard instances.
 func ParseExtraBuildRoots(envVal string) ([]*ReadOnlyRootGuard, error) {
 	if strings.TrimSpace(envVal) == "" {
 		return nil, nil

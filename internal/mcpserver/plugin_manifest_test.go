@@ -11,7 +11,7 @@ import (
 )
 
 func TestPluginManifestBundle(t *testing.T) {
-	pluginDir := filepath.Join("..", "..", "plugins", "arduino-doctor-mcp")
+	pluginDir := filepath.Join("..", "..", "plugins", "arduino-mcp")
 
 	// 1. Validate plugin.json strictly.
 	manifestBytes, err := os.ReadFile(filepath.Join(pluginDir, "plugin.json"))
@@ -47,6 +47,8 @@ func TestPluginManifestBundle(t *testing.T) {
 	}
 	if name, _ := raw["name"].(string); !kebabRe.MatchString(name) {
 		t.Errorf("plugin.json name %q must be kebab-case", name)
+	} else if name != "arduino-mcp" {
+		t.Errorf("plugin.json name = %q, want arduino-mcp", name)
 	}
 	author, ok := raw["author"].(map[string]any)
 	if !ok {
@@ -122,12 +124,12 @@ func TestPluginManifestBundle(t *testing.T) {
 	if err := json.Unmarshal(mcpBytes, &mcpCfg); err != nil {
 		t.Fatalf("parse mcp_config.json: %v", err)
 	}
-	srvCfg, ok := mcpCfg.MCPServers["arduino-doctor-mcp"]
+	srvCfg, ok := mcpCfg.MCPServers["arduino-mcp"]
 	if !ok {
-		t.Fatalf("mcp_config.json missing mcpServers[\"arduino-doctor-mcp\"]")
+		t.Fatalf("mcp_config.json missing mcpServers[\"arduino-mcp\"]")
 	}
-	if srvCfg.Command != "arduino-doctor-mcp" {
-		t.Errorf("mcp_config.json command = %q, want arduino-doctor-mcp", srvCfg.Command)
+	if srvCfg.Command != "arduino-mcp" {
+		t.Errorf("mcp_config.json command = %q, want arduino-mcp", srvCfg.Command)
 	}
 	if srvCfg.Args == nil || len(srvCfg.Args) != 0 {
 		t.Errorf("mcp_config.json args = %#v, want empty slice []", srvCfg.Args)
@@ -184,7 +186,7 @@ func TestPluginManifestBundle(t *testing.T) {
 		t.Errorf("rules/AGENTS.md must not start with YAML frontmatter")
 	}
 
-	// 5. Validate plugins/arduino-doctor-mcp/README.md.
+	// 5. Validate plugins/arduino-mcp/README.md.
 	readmeBytes, err := os.ReadFile(filepath.Join(pluginDir, "README.md"))
 	if err != nil {
 		t.Fatalf("read plugin README.md: %v", err)

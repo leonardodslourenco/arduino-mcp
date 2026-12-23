@@ -16,8 +16,8 @@
 coverage.txt
 coverage.html
 
-# Arduino Doctor managed build cache
-.arduino-doctor/
+# Arduino MCP managed build cache
+.arduino-mcp/
 
 # OS artifacts
 .DS_Store

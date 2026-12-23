@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/arduino"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/artifacts"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/crash"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/memreport"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/serialmon"
+	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
+	"github.com/leonardodslourenco/arduino-mcp/internal/artifacts"
+	"github.com/leonardodslourenco/arduino-mcp/internal/crash"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/memreport"
+	"github.com/leonardodslourenco/arduino-mcp/internal/serialmon"
 )
 
 type fakeCLI struct {

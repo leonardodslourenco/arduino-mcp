@@ -16,13 +16,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 const (
 	// ManifestFilename is the workspace-confined build manifest sidecar filename.
-	ManifestFilename = ".arduino-doctor-manifest.json"
+	ManifestFilename = ".arduino-mcp-manifest.json"
 	// ManifestSchemaVersion is the supported build manifest schema version.
 	ManifestSchemaVersion = 1
 	// MaxELFBytes caps ELF binary inspection and hashing at 64 MiB.
@@ -36,9 +36,9 @@ const (
 var elfMagic = []byte{0x7f, 'E', 'L', 'F'}
 
 var skippedSketchDirs = map[string]struct{}{
-	".git":            {},
-	".arduino-doctor": {},
-	"build":           {},
+	".git":         {},
+	".arduino-mcp": {},
+	"build":        {},
 }
 
 var trackedSourceExts = map[string]struct{}{
@@ -88,7 +88,7 @@ type SourceFileDigest struct {
 	MtimeNS int64  `json:"mtime_ns"`
 }
 
-// BuildManifest is stored atomically at <build_path>/.arduino-doctor-manifest.json.
+// BuildManifest is stored atomically at <build_path>/.arduino-mcp-manifest.json.
 type BuildManifest struct {
 	SchemaVersion int                `json:"schema_version"`
 	SketchRelPath string             `json:"sketch_rel_path"`
@@ -166,7 +166,7 @@ func NewResolver(workspace *fsguard.WorkspaceGuard, extraRoots []*fsguard.ReadOn
 }
 
 // RecordManifest validates the ELF binary, hashes sketch sources, and atomically writes
-// .arduino-doctor-manifest.json strictly inside WorkspaceGuard.
+// .arduino-mcp-manifest.json strictly inside WorkspaceGuard.
 func (r *Resolver) RecordManifest(ctx context.Context, req RecordManifestRequest) (*BuildManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -405,7 +405,7 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 			return res, nil
 		}
 		res.Freshness = FreshnessUnverifiedMtimeOnly
-		res.Warning = "No .arduino-doctor-manifest.json found in build directory; freshness was checked using file modification timestamps only. Recompile via sketch_compile for cryptographic freshness verification."
+		res.Warning = "No .arduino-mcp-manifest.json found in build directory; freshness was checked using file modification timestamps only. Recompile via sketch_compile for cryptographic freshness verification."
 		return res, nil
 	}
 
@@ -804,14 +804,14 @@ func validateManifestPathEntry(manifestPath string) (bool, error) {
 		return true, domain.NewError(
 			domain.ErrWorkspaceEscape,
 			fmt.Sprintf("build manifest path %q must not be a symlink or reparse point", manifestPath),
-			"Remove the symlink or junction at .arduino-doctor-manifest.json and recompile.",
+			"Remove the symlink or junction at .arduino-mcp-manifest.json and recompile.",
 		)
 	}
 	if !mode.IsRegular() {
 		return true, domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("build manifest path %q is not a regular file", manifestPath),
-			"Remove the non-regular entry at .arduino-doctor-manifest.json and recompile.",
+			"Remove the non-regular entry at .arduino-mcp-manifest.json and recompile.",
 		)
 	}
 	return true, nil
@@ -823,7 +823,7 @@ func writeManifestAtomic(buildAbs, manifestPath string, manifest *BuildManifest)
 		return domain.NewError(
 			domain.ErrWorkspaceEscape,
 			fmt.Sprintf("refusing to write manifest outside expected build path %q", expected),
-			"Ensure .arduino-doctor-manifest.json is not redirected via symlink or reparse point.",
+			"Ensure .arduino-mcp-manifest.json is not redirected via symlink or reparse point.",
 		)
 	}
 
@@ -840,7 +840,7 @@ func writeManifestAtomic(buildAbs, manifestPath string, manifest *BuildManifest)
 		)
 	}
 
-	tmpFile, err := os.CreateTemp(buildAbs, ".arduino-doctor-manifest-*.tmp")
+	tmpFile, err := os.CreateTemp(buildAbs, ".arduino-mcp-manifest-*.tmp")
 	if err != nil {
 		return domain.WrapError(domain.ErrInternal, "failed to create temporary manifest file", "", err)
 	}
@@ -901,7 +901,7 @@ func readManifest(manifestPath string) (*BuildManifest, bool, error) {
 		return nil, false, domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("build manifest path %q is not a regular file", manifestPath),
-			"Remove the non-regular entry at .arduino-doctor-manifest.json and recompile.",
+			"Remove the non-regular entry at .arduino-mcp-manifest.json and recompile.",
 		)
 	}
 
@@ -913,7 +913,7 @@ func readManifest(manifestPath string) (*BuildManifest, bool, error) {
 		return nil, false, domain.NewError(
 			domain.ErrParseJSON,
 			"build manifest exceeds maximum supported size",
-			"Recompile the sketch via sketch_compile to regenerate .arduino-doctor-manifest.json.",
+			"Recompile the sketch via sketch_compile to regenerate .arduino-mcp-manifest.json.",
 		)
 	}
 
@@ -921,7 +921,7 @@ func readManifest(manifestPath string) (*BuildManifest, bool, error) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, false, domain.WrapError(
 			domain.ErrParseJSON,
-			"failed to parse .arduino-doctor-manifest.json",
+			"failed to parse .arduino-mcp-manifest.json",
 			"Recompile the sketch via sketch_compile to regenerate a clean manifest.",
 			err,
 		)
@@ -930,7 +930,7 @@ func readManifest(manifestPath string) (*BuildManifest, bool, error) {
 		return nil, false, domain.NewError(
 			domain.ErrParseJSON,
 			fmt.Sprintf("unsupported manifest schema_version %d", manifest.SchemaVersion),
-			"Recompile the sketch via sketch_compile to regenerate .arduino-doctor-manifest.json.",
+			"Recompile the sketch via sketch_compile to regenerate .arduino-mcp-manifest.json.",
 		)
 	}
 	return &manifest, true, nil

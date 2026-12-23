@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/artifacts"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/artifacts"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 type fixedClock struct {
@@ -38,20 +38,20 @@ func setupSketchWorkspace(t *testing.T) (*fsguard.WorkspaceGuard, string, string
 	t.Helper()
 	ws := t.TempDir()
 	sketchDir := filepath.Join(ws, "sketches", "blink")
-	buildDir := filepath.Join(ws, ".arduino-doctor", "build", "blink-build")
+	buildDir := filepath.Join(ws, ".arduino-mcp", "build", "blink-build")
 
 	files := map[string]string{
-		"blink.ino":                "void setup() {}\nvoid loop() {}\n",
-		"helper.cpp":               "int helper() { return 1; }\n",
-		"helper.h":                 "int helper();\n",
-		"sub/boot.S":               ".global _start\n",
-		"sketch.yaml":              "default_fqbn: esp32:esp32:esp32\n",
-		"partitions.csv":           "nvs,data,nvs,0x9000,0x5000,\n",
-		"boards.local.txt":         "esp32.menu.FlashSize=4M\n",
-		"README.md":                "ignored markdown\n",
-		".git/config":              "ignored git\n",
-		"build/ignored.cpp":        "ignored build dir\n",
-		".arduino-doctor/skip.ino": "ignored doctor dir\n",
+		"blink.ino":             "void setup() {}\nvoid loop() {}\n",
+		"helper.cpp":            "int helper() { return 1; }\n",
+		"helper.h":              "int helper();\n",
+		"sub/boot.S":            ".global _start\n",
+		"sketch.yaml":           "default_fqbn: esp32:esp32:esp32\n",
+		"partitions.csv":        "nvs,data,nvs,0x9000,0x5000,\n",
+		"boards.local.txt":      "esp32.menu.FlashSize=4M\n",
+		"README.md":             "ignored markdown\n",
+		".git/config":           "ignored git\n",
+		"build/ignored.cpp":     "ignored build dir\n",
+		".arduino-mcp/skip.ino": "ignored doctor dir\n",
 	}
 	for rel, data := range files {
 		full := filepath.Join(sketchDir, filepath.FromSlash(rel))
@@ -287,7 +287,7 @@ func TestResolver_ELFDiscoveryAndValidationErrors(t *testing.T) {
 	}
 
 	// Missing ELF.
-	emptyBuild := filepath.Join(guard.Root(), ".arduino-doctor", "build", "empty")
+	emptyBuild := filepath.Join(guard.Root(), ".arduino-mcp", "build", "empty")
 	if err := os.MkdirAll(emptyBuild, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +336,7 @@ func TestResolver_ELFDiscoveryAndValidationErrors(t *testing.T) {
 	}
 
 	// Corrupt manifest JSON -> ErrParseJSON.
-	corruptBuild := filepath.Join(guard.Root(), ".arduino-doctor", "build", "corrupt")
+	corruptBuild := filepath.Join(guard.Root(), ".arduino-mcp", "build", "corrupt")
 	writeFakeELF(t, filepath.Join(corruptBuild, "blink.ino.elf"), "ok")
 	if err := os.WriteFile(filepath.Join(corruptBuild, artifacts.ManifestFilename), []byte("{corrupt"), 0o644); err != nil {
 		t.Fatal(err)
@@ -526,7 +526,7 @@ func TestResolver_SourceFileCapAndManifestWriteCap(t *testing.T) {
 			t.Fatal(readErr)
 		}
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), ".arduino-doctor-manifest-") {
+			if strings.HasPrefix(e.Name(), ".arduino-mcp-manifest-") {
 				t.Fatalf("unexpected temporary manifest file left behind: %q", e.Name())
 			}
 		}
@@ -535,7 +535,7 @@ func TestResolver_SourceFileCapAndManifestWriteCap(t *testing.T) {
 	t.Run("sketch exceeding maxSourceFiles rejected with ErrValidation", func(t *testing.T) {
 		ws := t.TempDir()
 		sketchDir := filepath.Join(ws, "huge-sketch")
-		buildDir := filepath.Join(ws, ".arduino-doctor", "build", "huge")
+		buildDir := filepath.Join(ws, ".arduino-mcp", "build", "huge")
 		if err := os.MkdirAll(sketchDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -642,10 +642,10 @@ func TestResolver_RootSketchDirAllowedWhileBuildPathRootRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"root_blink.ino":              "void setup() {}\nvoid loop() {}\n",
-		"helper.h":                    "int helper();\n",
-		".git/ignored.cpp":            "int git_ignored = 1;\n",
-		".arduino-doctor/ignored.cpp": "int doctor_ignored = 1;\n",
+		"root_blink.ino":           "void setup() {}\nvoid loop() {}\n",
+		"helper.h":                 "int helper();\n",
+		".git/ignored.cpp":         "int git_ignored = 1;\n",
+		".arduino-mcp/ignored.cpp": "int doctor_ignored = 1;\n",
 	}
 	for rel, data := range files {
 		full := filepath.Join(ws, filepath.FromSlash(rel))

@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/artifacts"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/execx"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/artifacts"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/execx"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 var (

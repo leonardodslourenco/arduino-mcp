@@ -13,16 +13,16 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/arduino"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/artifacts"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/crash"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/execx"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/mcpserver"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/memreport"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/serialmon"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/service"
+	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
+	"github.com/leonardodslourenco/arduino-mcp/internal/artifacts"
+	"github.com/leonardodslourenco/arduino-mcp/internal/crash"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/execx"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/mcpserver"
+	"github.com/leonardodslourenco/arduino-mcp/internal/memreport"
+	"github.com/leonardodslourenco/arduino-mcp/internal/serialmon"
+	"github.com/leonardodslourenco/arduino-mcp/internal/service"
 )
 
 const appVersion = "0.1.0"
@@ -43,7 +43,7 @@ func main() {
 	log.SetOutput(os.Stderr)
 
 	if err := run(mcpOut); err != nil {
-		fmt.Fprintf(os.Stderr, "arduino-doctor-mcp fatal error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "arduino-mcp fatal error: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -118,7 +118,7 @@ func run(mcpOut *os.File) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("starting arduino-doctor-mcp stdio server",
+	logger.Info("starting arduino-mcp stdio server",
 		"version", appVersion,
 		"workspace", wsGuard.Root(),
 		"cli_binary", cfg.CLIBinary,
@@ -133,31 +133,31 @@ func run(mcpOut *os.File) error {
 }
 
 func loadConfig(getenv func(string) string, getwd func() (string, error)) (config, error) {
-	ws := strings.TrimSpace(getenv("ARDUINO_DOCTOR_WORKSPACE"))
+	ws := strings.TrimSpace(getenv("ARDUINO_MCP_WORKSPACE"))
 	if ws == "" {
 		wd, err := getwd()
 		if err != nil {
 			return config{}, domain.WrapError(
 				domain.ErrValidation,
 				"failed to determine current working directory for workspace root",
-				"Set ARDUINO_DOCTOR_WORKSPACE explicitly.",
+				"Set ARDUINO_MCP_WORKSPACE explicitly.",
 				err,
 			)
 		}
 		ws = wd
 	}
 
-	extraRoots, err := fsguard.ParseExtraBuildRoots(getenv("ARDUINO_DOCTOR_EXTRA_BUILD_ROOTS"))
+	extraRoots, err := fsguard.ParseExtraBuildRoots(getenv("ARDUINO_MCP_EXTRA_BUILD_ROOTS"))
 	if err != nil {
 		return config{}, err
 	}
 
-	cliBin := strings.TrimSpace(getenv("ARDUINO_DOCTOR_CLI_PATH"))
+	cliBin := strings.TrimSpace(getenv("ARDUINO_MCP_CLI_PATH"))
 	if cliBin == "" {
 		cliBin = "arduino-cli"
 	}
 
-	logLevelRaw := strings.ToLower(strings.TrimSpace(getenv("ARDUINO_DOCTOR_LOG_LEVEL")))
+	logLevelRaw := strings.ToLower(strings.TrimSpace(getenv("ARDUINO_MCP_LOG_LEVEL")))
 	if logLevelRaw == "" {
 		logLevelRaw = "info"
 	}
@@ -166,11 +166,11 @@ func loadConfig(getenv func(string) string, getwd func() (string, error)) (confi
 		return config{}, err
 	}
 
-	warnPct, err := parseOptionalPct(getenv("ARDUINO_DOCTOR_MEM_WARN_PCT"), memreport.DefaultWarnPct, "ARDUINO_DOCTOR_MEM_WARN_PCT")
+	warnPct, err := parseOptionalPct(getenv("ARDUINO_MCP_MEM_WARN_PCT"), memreport.DefaultWarnPct, "ARDUINO_MCP_MEM_WARN_PCT")
 	if err != nil {
 		return config{}, err
 	}
-	critPct, err := parseOptionalPct(getenv("ARDUINO_DOCTOR_MEM_CRITICAL_PCT"), memreport.DefaultCriticalPct, "ARDUINO_DOCTOR_MEM_CRITICAL_PCT")
+	critPct, err := parseOptionalPct(getenv("ARDUINO_MCP_MEM_CRITICAL_PCT"), memreport.DefaultCriticalPct, "ARDUINO_MCP_MEM_CRITICAL_PCT")
 	if err != nil {
 		return config{}, err
 	}
@@ -205,7 +205,7 @@ func parseLogLevel(level string) (slog.Level, error) {
 	default:
 		return 0, domain.NewError(
 			domain.ErrValidation,
-			fmt.Sprintf("invalid ARDUINO_DOCTOR_LOG_LEVEL %q", level),
+			fmt.Sprintf("invalid ARDUINO_MCP_LOG_LEVEL %q", level),
 			"Supported log levels are: debug, info, warn, error.",
 		)
 	}

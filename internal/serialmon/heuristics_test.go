@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 func TestAnalyze_BootLoop(t *testing.T) {

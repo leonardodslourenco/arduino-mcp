@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"syscall"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 func classifyOSError(port string, err error) (domain.ErrorCode, string, bool) {
@@ -35,7 +35,7 @@ func portAccessDeniedHint(port string) string {
 			"For read-only inspection on Unix/macOS, run `lsof %s` or `fuser %s` to identify the owning process. "+
 			"On Linux, ensure your user belongs to the `dialout` (Debian/Ubuntu) or `uucp` (Arch/Fedora) group and re-login if recently added. "+
 			"If the port remains unresponsive, unplug and replug the USB cable. "+
-			"Note: arduino-doctor-mcp will not automatically terminate external OS processes.",
+			"Note: arduino-mcp will not automatically terminate external OS processes.",
 		p, p, p,
 	)
 }

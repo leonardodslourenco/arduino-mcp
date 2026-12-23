@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/execx"
+	"github.com/leonardodslourenco/arduino-mcp/internal/execx"
 )
 
 func TestLimitedBuffer_ExactAndTruncatedWrites(t *testing.T) {

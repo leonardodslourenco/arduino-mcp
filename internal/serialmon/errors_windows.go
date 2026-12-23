@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"syscall"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 const (
@@ -44,7 +44,7 @@ func portAccessDeniedHint(port string) string {
 		"Close any other serial monitor or IDE holding %s (e.g., Arduino IDE Serial Monitor, PuTTY, PlatformIO, CoolTerm). "+
 			"For read-only inspection on Windows, check which process owns the handle using Resource Monitor (CPU -> Associated Handles) or Sysinternals Process Explorer/Handle. "+
 			"If no process holds %s, unplug and replug the USB cable or re-check Device Manager driver status. "+
-			"Note: arduino-doctor-mcp will not automatically terminate external OS processes.",
+			"Note: arduino-mcp will not automatically terminate external OS processes.",
 		p, p,
 	)
 }
