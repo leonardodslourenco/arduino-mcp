@@ -368,3 +368,17 @@ func TestAddr2LineDecoder_RefinesArchFromManifestFQBN(t *testing.T) {
 		t.Fatalf("res.Crash = (%q, %q), want (esp32_riscv, esp32c3)", res.Crash.Arch, res.Crash.ChipHint)
 	}
 }
+
+func TestParseAddr2LineOutput_MaxDecodedFramesCap(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < MaxDecodedFrames+50; i++ {
+		sb.WriteString("0x42001234: fn() at sketch.ino:10\n")
+	}
+	frames, truncated := parseAddr2LineOutput(sb.String())
+	if !truncated {
+		t.Fatalf("expected truncated=true for > %d frames", MaxDecodedFrames)
+	}
+	if len(frames) != MaxDecodedFrames {
+		t.Fatalf("len(frames) = %d, want %d", len(frames), MaxDecodedFrames)
+	}
+}

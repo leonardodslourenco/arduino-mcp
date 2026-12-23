@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestRingBuffer_LinesAndCursors(t *testing.T) {
@@ -154,7 +155,8 @@ func TestRingBuffer_EvictionAndTruncation(t *testing.T) {
 		rb.Append([]byte("12345\n"), t0)
 		// Force eviction state manually to test defensive invariant.
 		rb.mu.Lock()
-		rb.entries = rb.entries[:0]
+		rb.head = 0
+		rb.count = 0
 		rb.bytes = 0
 		rb.droppedEntries = 1
 		rb.mu.Unlock()
@@ -256,5 +258,38 @@ func TestRingBuffer_Read_LimitOverflow(t *testing.T) {
 	}
 	if res.Entries[2].Seq != 4 || res.Entries[2].Text != "four" || res.NextCursor != 4 {
 		t.Fatalf("unexpected last entry or cursor: %+v", res)
+	}
+}
+
+func TestRingBuffer_UTF8SplitGuardAndDiagnosticSnapshot(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	rb := NewRingBuffer(RingBufferConfig{
+		MaxBytes:     1024,
+		MaxEntries:   64,
+		MaxLineBytes: 8,
+		IdleFlush:    100 * time.Millisecond,
+	})
+
+	// "1234567" (7 bytes) + "é" (0xC3 0xA9, 2 bytes) straddles MaxLineBytes=8.
+	rb.Append([]byte("1234567é\n"), t0)
+	res := rb.Read(0, 10)
+	if len(res.Entries) != 2 {
+		t.Fatalf("expected 2 entries, got %+v", res.Entries)
+	}
+	if !utf8.ValidString(res.Entries[0].Text) || res.Entries[0].Text != "1234567" || !res.Entries[0].Partial {
+		t.Fatalf("first entry split UTF-8 rune or wrong text: %+v", res.Entries[0])
+	}
+	if !utf8.ValidString(res.Entries[1].Text) || res.Entries[1].Text != "é" || res.Entries[1].Partial {
+		t.Fatalf("second entry wrong text: %+v", res.Entries[1])
+	}
+
+	// DiagnosticSnapshot flushes idle partial and captures consistent state under one lock.
+	rb.Append([]byte("idle"), t0.Add(time.Second))
+	snap := rb.DiagnosticSnapshot(t0.Add(2 * time.Second))
+	if len(snap.Entries) != 3 || snap.Entries[2].Text != "idle" || snap.Stats.Entries != 3 {
+		t.Fatalf("unexpected DiagnosticSnapshot: %+v", snap)
+	}
+	if !bytes.Contains(snap.RawTail, []byte("idle")) {
+		t.Fatalf("expected RawTail to contain 'idle', got %q", snap.RawTail)
 	}
 }

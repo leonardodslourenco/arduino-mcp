@@ -43,6 +43,27 @@ func splitRootAndElems(rawPath, _ string) (bool, string, []string, error) {
 	return false, "", strings.Split(rawPath, "/"), nil
 }
 
+func stripCanonicalRootPrefix(canonicalRoot, rootPrefix string, elems []string) ([]string, bool) {
+	if rootPrefix != "/" || !strings.HasPrefix(canonicalRoot, "/") {
+		return nil, false
+	}
+	rootElems := strings.Split(canonicalRoot[1:], "/")
+	i := 0
+	for _, rseg := range rootElems {
+		if rseg == "" {
+			continue
+		}
+		for i < len(elems) && (elems[i] == "" || elems[i] == ".") {
+			i++
+		}
+		if i >= len(elems) || elems[i] != rseg {
+			return nil, false
+		}
+		i++
+	}
+	return elems[i:], true
+}
+
 func isNotDirErr(err error) bool {
 	return errors.Is(err, syscall.ENOTDIR)
 }

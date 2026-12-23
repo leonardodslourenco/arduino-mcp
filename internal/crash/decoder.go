@@ -13,6 +13,9 @@ import (
 	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
+// MaxDecodedFrames caps the number of decoded frames parsed from addr2line output.
+const MaxDecodedFrames = 512
+
 var (
 	addr2LineHeaderRe = regexp.MustCompile(`^(0x[0-9a-fA-F]{1,16}):\s*(.*)$`)
 	discriminatorRe   = regexp.MustCompile(`\s*\(discriminator\s+(\d+)\)\s*$`)
@@ -213,7 +216,10 @@ func (d *Addr2LineDecoder) Decode(ctx context.Context, req DecodeRequest) (*Deco
 		})
 	}
 
-	frames := parseAddr2LineOutput(string(cmdRes.Stdout))
+	frames, truncated := parseAddr2LineOutput(string(cmdRes.Stdout))
+	if truncated {
+		warnings = append(warnings, fmt.Sprintf("Decoded frames truncated to maximum limit of %d.", MaxDecodedFrames))
+	}
 	return &DecodeResult{
 		Crash:            *parsed,
 		Symbolicated:     len(frames) > 0,
@@ -246,15 +252,26 @@ func formatStaleOverrideWarning(elfRes *artifacts.ELFResolution) string {
 	return fmt.Sprintf("Decoded against stale ELF (%s) because allow_stale_elf=true.", elfRes.Freshness)
 }
 
-func parseAddr2LineOutput(stdout string) []DecodedFrame {
-	normalized := strings.ReplaceAll(stdout, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	lines := strings.Split(normalized, "\n")
-
+func parseAddr2LineOutput(stdout string) ([]DecodedFrame, bool) {
 	var frames []DecodedFrame
 	lastAddr := ""
+	truncated := false
 
-	for _, rawLine := range lines {
+	for rem := stdout; len(rem) > 0; {
+		var rawLine string
+		idx := strings.IndexAny(rem, "\r\n")
+		if idx < 0 {
+			rawLine = rem
+			rem = ""
+		} else {
+			rawLine = rem[:idx]
+			if rem[idx] == '\r' && idx+1 < len(rem) && rem[idx+1] == '\n' {
+				rem = rem[idx+2:]
+			} else {
+				rem = rem[idx+1:]
+			}
+		}
+
 		if strings.TrimSpace(rawLine) == "" {
 			continue
 		}
@@ -276,6 +293,11 @@ func parseAddr2LineOutput(stdout string) []DecodedFrame {
 			continue
 		}
 
+		if len(frames) >= MaxDecodedFrames {
+			truncated = true
+			break
+		}
+
 		fn, file, lineNum, disc := parseFuncAndLocation(body)
 		resolved := (fn != "" && fn != "??") || (file != "" && file != "??") || lineNum > 0
 
@@ -291,7 +313,7 @@ func parseAddr2LineOutput(stdout string) []DecodedFrame {
 		})
 	}
 
-	return frames
+	return frames, truncated
 }
 
 func normalizeOutputAddr(raw string) string {

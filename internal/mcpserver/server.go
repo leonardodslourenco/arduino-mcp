@@ -3,7 +3,9 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -122,7 +124,19 @@ func registerTool[In any, Out any](
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        name,
 		Description: description,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (callRes *mcp.CallToolResult, callOut any, callErr error) {
+		defer func() {
+			if r := recover(); r != nil {
+				s.logger.Error("tool handler panic recovered",
+					"tool", name,
+					"panic", r,
+					"stack", string(debug.Stack()),
+				)
+				callRes = s.toolErrorResult(name, fmt.Errorf("panic recovered: %v", r))
+				callOut = nil
+				callErr = nil
+			}
+		}()
 		out, err := fn(ctx, input)
 		if err != nil {
 			return s.toolErrorResult(name, err), nil, nil

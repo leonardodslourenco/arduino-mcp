@@ -362,3 +362,82 @@ func TestServer_OnShutdownOnContextCancel(t *testing.T) {
 		t.Fatalf("OnShutdown calls=%d hadLiveDeadline=%v, want 1/true", calls.Load(), hadLiveDeadline.Load())
 	}
 }
+
+func TestServer_ToolPanicRecovery(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError}))
+	svc := &fakeService{
+		compileFn: func(context.Context, service.CompileInput) (*service.CompileOutput, error) {
+			panic("boom-sensitive-detail")
+		},
+	}
+	srv, err := New(svc, Options{Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- srv.Run(ctx, &mcp.IOTransport{Reader: c2sR, Writer: s2cW})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "panic-test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: s2cR, Writer: c2sW}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+
+	panicRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sketch_compile",
+		Arguments: map[string]any{
+			"sketch_path": "blink",
+			"fqbn":        "esp32:esp32:esp32",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(panicking) protocol error = %v", err)
+	}
+	if !panicRes.IsError || len(panicRes.Content) == 0 {
+		t.Fatalf("expected IsError=true on panic, got %+v", panicRes)
+	}
+	tc, ok := panicRes.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected TextContent, got %T", panicRes.Content[0])
+	}
+	if strings.Contains(tc.Text, "boom-sensitive-detail") {
+		t.Fatalf("panic detail leaked to MCP client: %s", tc.Text)
+	}
+	var parsedErr domain.DoctorError
+	if err := json.Unmarshal([]byte(tc.Text), &parsedErr); err != nil {
+		t.Fatalf("unmarshal error payload %q: %v", tc.Text, err)
+	}
+	if parsedErr.Code != domain.ErrInternal {
+		t.Fatalf("code = %q, want %q", parsedErr.Code, domain.ErrInternal)
+	}
+
+	// Subsequent tool calls must still succeed.
+	okRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "doctor_environment_check",
+		Arguments: map[string]any{},
+	})
+	if err != nil || okRes.IsError {
+		t.Fatalf("subsequent call failed: res=%+v err=%v", okRes, err)
+	}
+
+	_ = session.Close()
+	_ = c2sW.Close()
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down cleanly")
+	}
+
+	if !strings.Contains(logBuf.String(), "boom-sensitive-detail") {
+		t.Fatalf("expected panic logged to stderr logger, got %q", logBuf.String())
+	}
+}

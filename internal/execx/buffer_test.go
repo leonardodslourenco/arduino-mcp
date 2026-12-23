@@ -73,3 +73,19 @@ func TestLimitedBuffer_PartialSpanWriteAndConcurrency(t *testing.T) {
 		t.Fatalf("unexpected concurrent result: len=%d truncated=%v total=%d", len(cbuf.Bytes()), cbuf.Truncated(), cbuf.TotalWritten())
 	}
 }
+
+func TestLimitedBuffer_TakeBytes(t *testing.T) {
+	buf := execx.NewLimitedBuffer(16)
+	_, _ = buf.Write([]byte("hello world"))
+	got := buf.TakeBytes()
+	if string(got) != "hello world" {
+		t.Fatalf("TakeBytes() = %q, want %q", string(got), "hello world")
+	}
+	if buf.String() != "" || len(buf.Bytes()) != 0 {
+		t.Fatalf("expected buffer reset after TakeBytes(), got %q", buf.String())
+	}
+	_, _ = buf.Write([]byte("next"))
+	if string(buf.TakeBytes()) != "next" {
+		t.Fatalf("expected buffer reusable after TakeBytes()")
+	}
+}

@@ -131,6 +131,7 @@ func TestValidateAndNormalizePortForOS(t *testing.T) {
 		"/dev/ttyUSB0;ls",
 		"/dev/cu.foo/bar",
 		"/dev/ttyUSB0\n",
+		"/dev/tty." + strings.Repeat("a", 125),
 	}
 	for _, port := range unixInvalid {
 		if err := fsguard.ValidatePortForOS(port, "linux"); !domain.IsCode(err, domain.ErrValidation) {

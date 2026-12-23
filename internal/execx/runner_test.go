@@ -208,7 +208,7 @@ func TestOSRunner_ValidationAndNotFound(t *testing.T) {
 	if _, err := runner.Run(context.Background(), execx.CommandSpec{Binary: " arduino-cli "}); !domain.IsCode(err, domain.ErrValidation) {
 		t.Fatalf("whitespace-padded binary error = %v, want ErrValidation", err)
 	}
-	for _, shell := range []string{"cmd", "cmd.exe", `C:\Windows\System32\cmd.exe`, "sh", "sh.exe", "/bin/sh", "bash", "bash.exe", "zsh.exe", "powershell.exe", "pwsh", "pwsh.exe"} {
+	for _, shell := range []string{"cmd", "cmd.exe", `C:\Windows\System32\cmd.exe`, "sh", "sh.exe", "/bin/sh", "bash", "bash.exe", "zsh.exe", "powershell.exe", "pwsh", "pwsh.exe", "wscript", "wscript.exe", "cscript", "cscript.exe", "mshta", "mshta.exe", "wsl", "wsl.exe"} {
 		if _, err := runner.Run(context.Background(), execx.CommandSpec{Binary: shell, Args: []string{"/c", "echo"}}); !domain.IsCode(err, domain.ErrValidation) {
 			t.Errorf("shell binary %q error = %v, want ErrValidation", shell, err)
 		}
@@ -230,5 +230,20 @@ func TestOSRunner_ValidationAndNotFound(t *testing.T) {
 		Binary: "definitely-missing-arduino-mcp-binary-99999",
 	}); !domain.IsCode(err, domain.ErrCLINotFound) {
 		t.Fatalf("missing binary error = %v, want ErrCLINotFound", err)
+	}
+}
+
+func TestOSRunner_PreStartDeadlineTimeout(t *testing.T) {
+	runner := execx.NewOSRunner(nil)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	spec := helperSpec("echo")
+	res, err := runner.Run(ctx, spec)
+	if !domain.IsCode(err, domain.ErrTimeout) {
+		t.Fatalf("expired deadline before Start error = %v, want ErrTimeout", err)
+	}
+	if !res.TimedOut || res.ExitCode != -1 {
+		t.Fatalf("expected TimedOut=true ExitCode=-1, got %+v", res)
 	}
 }

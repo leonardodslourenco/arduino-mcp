@@ -455,3 +455,104 @@ func TestCLIAdapter_RootSketchDirAllowedWhileBuildPathRootRejected(t *testing.T)
 		t.Fatalf("Upload(SketchDir=root) failed: %v", err)
 	}
 }
+
+func TestCLIAdapter_BuildPathSafetyAndBoundedErrorDetails(t *testing.T) {
+	adapter, _, ws, sketchDir := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+		return execx.CommandResult{Stdout: []byte(`{"success":true}`), ExitCode: 0}, nil
+	})
+
+	// 1. build_path == sketch_path rejected.
+	if _, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+		SketchDir: sketchDir,
+		BuildPath: sketchDir,
+		FQBN:      "esp32:esp32:esp32s3",
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("build_path == sketch_path err = %v, want ErrValidation", err)
+	}
+
+	// 2. build_path ancestor of sketch_path rejected.
+	nestedSketch := filepath.Join(sketchDir, "sub")
+	if err := os.MkdirAll(nestedSketch, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+		SketchDir: nestedSketch,
+		BuildPath: sketchDir,
+		FQBN:      "esp32:esp32:esp32s3",
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("build_path ancestor of sketch err = %v, want ErrValidation", err)
+	}
+
+	// 3. build_path inside .git rejected.
+	if _, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+		SketchDir: sketchDir,
+		BuildPath: filepath.Join(ws.Root(), ".git", "build"),
+		FQBN:      "esp32:esp32:esp32s3",
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("build_path inside .git err = %v, want ErrValidation", err)
+	}
+
+	// 4. build_path pointing to an existing regular file rejected.
+	regFile := filepath.Join(ws.Root(), "not-a-dir.txt")
+	if err := os.WriteFile(regFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+		SketchDir: sketchDir,
+		BuildPath: regFile,
+		FQBN:      "esp32:esp32:esp32s3",
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("build_path regular file err = %v, want ErrValidation", err)
+	}
+
+	// 5. Oversized compile & upload error details bounded to trailing 64 KiB.
+	hugeErr := strings.Repeat("E", 80*1024) + "TAIL_MARKER"
+	failAdapter, _, _, failSketch := newTestAdapter(t, func(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
+		if len(spec.Args) > 0 && spec.Args[0] == "upload" {
+			return execx.CommandResult{
+				Stdout:   []byte(`{"error":"upload boom","stderr":"` + hugeErr + `"}`),
+				ExitCode: 1,
+			}, nil
+		}
+		return execx.CommandResult{
+			Stdout:   []byte(`{"success":false,"error":"compile boom","compiler_err":"` + hugeErr + `"}`),
+			Stderr:   []byte(hugeErr),
+			ExitCode: 1,
+		}, nil
+	})
+	_, cErr := failAdapter.Compile(context.Background(), arduino.CompileRequest{
+		SketchDir: failSketch,
+		FQBN:      "esp32:esp32:esp32s3",
+	})
+	docC, ok := domain.AsDoctorError(cErr)
+	if !ok {
+		t.Fatalf("expected DoctorError from failed Compile, got %v", cErr)
+	}
+	compErr, _ := docC.Details["compiler_err"].(string)
+	if len(compErr) > 64*1024 || !strings.HasSuffix(compErr, "TAIL_MARKER") {
+		t.Fatalf("compiler_err not tail-bounded: len=%d", len(compErr))
+	}
+	if trunc, _ := docC.Details["compiler_err_details_truncated"].(bool); !trunc {
+		t.Fatalf("expected compiler_err_details_truncated=true, details=%v", docC.Details)
+	}
+	if trunc, _ := docC.Details["stderr_details_truncated"].(bool); !trunc {
+		t.Fatalf("expected stderr_details_truncated=true")
+	}
+
+	_, uErr := failAdapter.Upload(context.Background(), arduino.UploadRequest{
+		SketchDir: failSketch,
+		FQBN:      "esp32:esp32:esp32s3",
+		Port:      testPortForOS(),
+	})
+	docU, ok := domain.AsDoctorError(uErr)
+	if !ok {
+		t.Fatalf("expected DoctorError from failed Upload, got %v", uErr)
+	}
+	upStderr, _ := docU.Details["stderr"].(string)
+	if len(upStderr) > 64*1024 || !strings.HasSuffix(upStderr, "TAIL_MARKER") {
+		t.Fatalf("upload stderr not tail-bounded: len=%d", len(upStderr))
+	}
+	if trunc, _ := docU.Details["stderr_details_truncated"].(bool); !trunc {
+		t.Fatalf("expected upload stderr_details_truncated=true")
+	}
+}

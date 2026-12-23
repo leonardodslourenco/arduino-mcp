@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -28,9 +29,12 @@ const (
 	// MaxELFBytes caps ELF binary inspection and hashing at 64 MiB.
 	MaxELFBytes = 64 * 1024 * 1024
 
+	// DefaultMaxSourceFiles is the default maximum number of tracked sketch source files.
+	DefaultMaxSourceFiles = 4096
+
 	maxManifestBytes   = 4 * 1024 * 1024
 	maxSourceFileBytes = 16 * 1024 * 1024
-	maxSourceFiles     = 4096
+	sourceCopyBufSize  = 32 * 1024
 )
 
 var elfMagic = []byte{0x7f, 'E', 'L', 'F'}
@@ -139,16 +143,29 @@ type ElfArtifactResolver interface {
 	Resolve(ctx context.Context, req ResolveELFRequest) (*ELFResolution, error)
 }
 
+// ResolverOption configures optional Resolver parameters.
+type ResolverOption func(*Resolver)
+
+// WithMaxSourceFiles overrides DefaultMaxSourceFiles when n > 0.
+func WithMaxSourceFiles(n int) ResolverOption {
+	return func(r *Resolver) {
+		if n > 0 {
+			r.maxSourceFiles = n
+		}
+	}
+}
+
 // Resolver implements ElfArtifactResolver with workspace confinement and optional
 // read-only external build roots.
 type Resolver struct {
-	workspace  *fsguard.WorkspaceGuard
-	extraRoots []*fsguard.ReadOnlyRootGuard
-	clock      domain.Clock
+	workspace      *fsguard.WorkspaceGuard
+	extraRoots     []*fsguard.ReadOnlyRootGuard
+	clock          domain.Clock
+	maxSourceFiles int
 }
 
 // NewResolver constructs a Resolver bound to workspace and optional read-only extraRoots.
-func NewResolver(workspace *fsguard.WorkspaceGuard, extraRoots []*fsguard.ReadOnlyRootGuard, clock domain.Clock) *Resolver {
+func NewResolver(workspace *fsguard.WorkspaceGuard, extraRoots []*fsguard.ReadOnlyRootGuard, clock domain.Clock, opts ...ResolverOption) *Resolver {
 	if clock == nil {
 		clock = domain.RealClock{}
 	}
@@ -158,11 +175,18 @@ func NewResolver(workspace *fsguard.WorkspaceGuard, extraRoots []*fsguard.ReadOn
 			rootsCopy = append(rootsCopy, r)
 		}
 	}
-	return &Resolver{
-		workspace:  workspace,
-		extraRoots: rootsCopy,
-		clock:      clock,
+	res := &Resolver{
+		workspace:      workspace,
+		extraRoots:     rootsCopy,
+		clock:          clock,
+		maxSourceFiles: DefaultMaxSourceFiles,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(res)
+		}
+	}
+	return res
 }
 
 // RecordManifest validates the ELF binary, hashes sketch sources, and atomically writes
@@ -226,7 +250,7 @@ func (r *Resolver) RecordManifest(ctx context.Context, req RecordManifestRequest
 		return nil, err
 	}
 
-	sources, err := scanSketchSources(ctx, r.workspace, sketchAbs)
+	sources, err := scanSketchSources(ctx, r.workspace, sketchAbs, r.maxSourceFiles, true)
 	if err != nil {
 		return nil, err
 	}
@@ -369,11 +393,6 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 		return nil, err
 	}
 
-	currentSources, err := scanSketchSources(ctx, r.workspace, sketchAbs)
-	if err != nil {
-		return nil, err
-	}
-
 	res := &ELFResolution{
 		ELFPath:      elfAbs,
 		BuildPath:    buildAbs,
@@ -384,14 +403,17 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 	if _, err := buildGuard.Rel(buildAbs); err != nil {
 		return nil, err
 	}
-	manifestPath := filepath.Join(buildAbs, ManifestFilename)
 
-	manifest, found, err := readManifest(manifestPath)
+	manifest, found, err := readManifest(buildAbs)
 	if err != nil {
 		return nil, err
 	}
 
 	if !found {
+		currentSources, scanErr := scanSketchSources(ctx, r.workspace, sketchAbs, r.maxSourceFiles, false)
+		if scanErr != nil {
+			return nil, scanErr
+		}
 		modified := make([]string, 0)
 		for _, src := range currentSources {
 			if src.MtimeNS > elfMtimeNS {
@@ -419,6 +441,11 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 	if req.FQBN != "" && manifest.FQBN != "" && req.FQBN != manifest.FQBN {
 		res.Freshness = FreshnessStaleFQBNMismatch
 		return res, nil
+	}
+
+	currentSources, err := scanSketchSources(ctx, r.workspace, sketchAbs, r.maxSourceFiles, true)
+	if err != nil {
+		return nil, err
 	}
 
 	modified, added, deleted := diffSources(manifest.Sources, currentSources)
@@ -558,7 +585,26 @@ func verifyELFRegularFile(elfAbs string) error {
 }
 
 func validateAndHashELF(elfAbs string) (string, int64, int64, error) {
-	f, err := os.Open(elfAbs)
+	root, err := os.OpenRoot(filepath.Dir(elfAbs))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", 0, 0, domain.WrapError(
+				domain.ErrELFNotFound,
+				fmt.Sprintf("ELF file not found: %q", elfAbs),
+				"Compile the sketch or verify elf_path.",
+				err,
+			)
+		}
+		return "", 0, 0, domain.WrapError(
+			domain.ErrValidation,
+			fmt.Sprintf("failed to open ELF directory for %q", elfAbs),
+			"Verify file permissions.",
+			err,
+		)
+	}
+	defer root.Close()
+
+	f, err := openRootRegularNonBlock(root, filepath.Base(elfAbs))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", 0, 0, domain.WrapError(
@@ -638,10 +684,12 @@ func validateAndHashELF(elfAbs string) (string, int64, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), totalBytes, fi.ModTime().UnixNano(), nil
 }
 
-func scanSketchSources(ctx context.Context, workspace *fsguard.WorkspaceGuard, sketchAbs string) ([]SourceFileDigest, error) {
+func scanSketchSources(ctx context.Context, workspace *fsguard.WorkspaceGuard, sketchAbs string, maxFiles int, hashContents bool) ([]SourceFileDigest, error) {
 	type sourceCandidate struct {
 		relPath    string
 		targetPath string
+		isLink     bool
+		entry      fs.DirEntry
 	}
 	candidates := make([]sourceCandidate, 0)
 
@@ -667,8 +715,14 @@ func scanSketchSources(ctx context.Context, workspace *fsguard.WorkspaceGuard, s
 			return nil
 		}
 
+		if !isTrackedSourceFile(name) {
+			return nil
+		}
+
 		targetPath := path
+		isLink := false
 		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			isLink = true
 			resolved, resErr := workspace.Resolve(path, fsguard.ResolveOpts{
 				MustExist:  true,
 				MustBeFile: true,
@@ -682,14 +736,10 @@ func scanSketchSources(ctx context.Context, workspace *fsguard.WorkspaceGuard, s
 			return nil
 		}
 
-		if !isTrackedSourceFile(name) {
-			return nil
-		}
-
-		if len(candidates) >= maxSourceFiles {
+		if len(candidates) >= maxFiles {
 			return domain.NewError(
 				domain.ErrValidation,
-				fmt.Sprintf("sketch exceeds maximum tracked source file count of %d", maxSourceFiles),
+				fmt.Sprintf("sketch exceeds maximum tracked source file count of %d", maxFiles),
 				"Exclude generated or vendor directories from the sketch folder.",
 			)
 		}
@@ -701,6 +751,8 @@ func scanSketchSources(ctx context.Context, workspace *fsguard.WorkspaceGuard, s
 		candidates = append(candidates, sourceCandidate{
 			relPath:    filepath.ToSlash(rel),
 			targetPath: targetPath,
+			isLink:     isLink,
+			entry:      d,
 		})
 		return nil
 	})
@@ -719,11 +771,40 @@ func scanSketchSources(ctx context.Context, workspace *fsguard.WorkspaceGuard, s
 	})
 
 	digests := make([]SourceFileDigest, 0, len(candidates))
+	if !hashContents {
+		for _, cand := range candidates {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, domain.WrapError(domain.ErrInternal, "sketch source scan canceled", "", ctxErr)
+			}
+			var fi fs.FileInfo
+			var infoErr error
+			if cand.isLink {
+				fi, infoErr = os.Stat(cand.targetPath)
+			} else {
+				fi, infoErr = cand.entry.Info()
+			}
+			if infoErr != nil {
+				return nil, domain.WrapError(domain.ErrValidation, "failed to scan sketch source files", "", infoErr)
+			}
+			if !fi.Mode().IsRegular() {
+				return nil, domain.NewError(domain.ErrValidation, fmt.Sprintf("source %q is not a regular file", cand.targetPath), "")
+			}
+			digests = append(digests, SourceFileDigest{
+				RelPath: cand.relPath,
+				Size:    fi.Size(),
+				MtimeNS: fi.ModTime().UnixNano(),
+			})
+		}
+		return digests, nil
+	}
+
+	h := sha256.New()
+	copyBuf := make([]byte, sourceCopyBufSize)
 	for _, cand := range candidates {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, domain.WrapError(domain.ErrInternal, "sketch source scan canceled", "", ctxErr)
 		}
-		digest, size, mtimeNS, hashErr := hashRegularFile(cand.targetPath, maxSourceFileBytes)
+		digest, size, mtimeNS, hashErr := hashRegularFile(cand.targetPath, maxSourceFileBytes, h, copyBuf)
 		if hashErr != nil {
 			if _, ok := domain.AsDoctorError(hashErr); ok {
 				return nil, hashErr
@@ -749,8 +830,14 @@ func isTrackedSourceFile(filename string) bool {
 	return ok
 }
 
-func hashRegularFile(path string, maxBytes int64) (string, int64, int64, error) {
-	f, err := os.Open(path)
+func hashRegularFile(path string, maxBytes int64, h hash.Hash, copyBuf []byte) (string, int64, int64, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return "", 0, 0, err
+	}
+	defer root.Close()
+
+	f, err := openRootRegularNonBlock(root, filepath.Base(path))
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -771,8 +858,8 @@ func hashRegularFile(path string, maxBytes int64) (string, int64, int64, error) 
 		)
 	}
 
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, maxBytes+1))
+	h.Reset()
+	n, err := io.CopyBuffer(h, io.LimitReader(f, maxBytes+1), copyBuf)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -875,33 +962,80 @@ func writeManifestAtomic(buildAbs, manifestPath string, manifest *BuildManifest)
 	return nil
 }
 
-func readManifest(manifestPath string) (*BuildManifest, bool, error) {
-	exists, err := validateManifestPathEntry(manifestPath)
-	if err != nil {
-		return nil, false, err
-	}
-	if !exists {
-		return nil, false, nil
-	}
-
-	f, err := os.Open(manifestPath)
+func readManifest(buildAbs string) (*BuildManifest, bool, error) {
+	manifestPath := filepath.Join(buildAbs, ManifestFilename)
+	root, err := os.OpenRoot(buildAbs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
-		return nil, false, domain.WrapError(domain.ErrValidation, "failed to open build manifest", "", err)
+		return nil, false, domain.WrapError(
+			domain.ErrValidation,
+			fmt.Sprintf("failed to open build directory for manifest %q", manifestPath),
+			"Verify build directory permissions and manifest path.",
+			err,
+		)
 	}
-	defer f.Close()
+	defer root.Close()
 
-	fi, err := f.Stat()
+	linfo, err := root.Lstat(ManifestFilename)
 	if err != nil {
-		return nil, false, domain.WrapError(domain.ErrValidation, "failed to stat build manifest", "", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, domain.WrapError(
+			domain.ErrValidation,
+			fmt.Sprintf("failed to inspect build manifest %q", manifestPath),
+			"Verify build directory permissions and manifest path.",
+			err,
+		)
 	}
-	if !fi.Mode().IsRegular() {
+	mode := linfo.Mode()
+	if mode&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return nil, false, domain.NewError(
+			domain.ErrWorkspaceEscape,
+			fmt.Sprintf("build manifest path %q must not be a symlink or reparse point", manifestPath),
+			"Remove the symlink or junction at .arduino-mcp-manifest.json and recompile.",
+		)
+	}
+	if !mode.IsRegular() {
 		return nil, false, domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("build manifest path %q is not a regular file", manifestPath),
 			"Remove the non-regular entry at .arduino-mcp-manifest.json and recompile.",
+		)
+	}
+
+	f, err := openRootRegularNoFollow(root, ManifestFilename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, domain.WrapError(
+			domain.ErrWorkspaceEscape,
+			fmt.Sprintf("build manifest path %q failed safe root-confined open", manifestPath),
+			"Ensure .arduino-mcp-manifest.json is a regular file and not a symlink or reparse point.",
+			err,
+		)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, false, domain.WrapError(domain.ErrValidation, "failed to stat build manifest", "", err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, false, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("build manifest path %q is not a regular file", manifestPath),
+			"Remove the non-regular entry at .arduino-mcp-manifest.json and recompile.",
+		)
+	}
+	if !os.SameFile(linfo, finfo) {
+		return nil, false, domain.NewError(
+			domain.ErrWorkspaceEscape,
+			fmt.Sprintf("build manifest path %q changed while opening", manifestPath),
+			"Ensure no concurrent process replaces .arduino-mcp-manifest.json during resolution.",
 		)
 	}
 

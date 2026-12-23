@@ -10,7 +10,10 @@ import (
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
-const maxFQBNLength = 256
+const (
+	maxFQBNLength = 256
+	maxPortLength = 128
+)
 
 var (
 	fqbnRegex    = regexp.MustCompile(`^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+(:[a-zA-Z0-9_=-]+(,[a-zA-Z0-9_=-]+)*)?$`)
@@ -60,7 +63,7 @@ func ValidatePort(port string) error {
 
 // ValidatePortForOS validates a serial port identifier for the specified GOOS.
 func ValidatePortForOS(port, goos string) error {
-	if port == "" || hasControlOrWhitespace(port) {
+	if port == "" || len(port) > maxPortLength || hasControlOrWhitespace(port) {
 		return domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("invalid serial port %q", port),

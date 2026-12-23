@@ -521,3 +521,98 @@ func TestReadCached_MissingExtraRootAndEscape(t *testing.T) {
 		t.Fatalf("ReadCached(symlink) err = %v, want WORKSPACE_ESCAPE", err)
 	}
 }
+
+func TestMemReport_RodataNegativeSectionsExtremePctAndTailFallback(t *testing.T) {
+	rep, err := NewReporter(nil, nil, fixedClock{now: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// rodata belongs in Flash, not RAM; negative section sizes are ignored.
+	snap, err := rep.Compute(ComputeRequest{
+		FQBN: "esp32:esp32:esp32",
+		Sections: []SectionSize{
+			{Name: "text", Size: 1000, MaxSize: 10000},
+			{Name: ".rodata", Size: 500, MaxSize: 10000},
+			{Name: "flash_rodata", Size: 200, MaxSize: 10000},
+			{Name: "custom_metadata", Size: 9999, MaxSize: 10000},
+			{Name: "data", Size: 300, MaxSize: 5000},
+			{Name: "bss", Size: -100, MaxSize: 5000},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Flash.UsedBytes != 1700 {
+		t.Fatalf("Flash.UsedBytes = %d, want 1700 (text+rodata+flash_rodata)", snap.Flash.UsedBytes)
+	}
+	if snap.RAM.UsedBytes != 300 {
+		t.Fatalf("RAM.UsedBytes = %d, want 300 (data only; no rodata, no custom_metadata, no negative bss)", snap.RAM.UsedBytes)
+	}
+
+	// Trailing-window regex fallback: summary near start of >16 KiB compilerOut still found.
+	earlySummary := "Sketch uses 12,345 bytes (10%) of program storage space. Maximum is 123,456 bytes.\n" +
+		"Global variables use 1,234 bytes (5%) of dynamic memory, leaving 23,456 bytes for local variables. Maximum is 24,690 bytes.\n" +
+		strings.Repeat("noise line\n", 2000)
+	snapEarly, err := rep.Compute(ComputeRequest{
+		FQBN:        "esp32:esp32:esp32",
+		CompilerOut: earlySummary,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapEarly.Flash.UsedBytes != 12345 || snapEarly.RAM.UsedBytes != 1234 {
+		t.Fatalf("expected full fallback to match early summary, got flash=%d ram=%d", snapEarly.Flash.UsedBytes, snapEarly.RAM.UsedBytes)
+	}
+
+	// Persisted snapshot with extreme 1e307 used_pct rejected by ReadCached and ignored with warning on ComputeAndPersist.
+	ws := t.TempDir()
+	buildDir := filepath.Join(ws, "build")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsGuard, err := fsguard.NewWorkspaceGuard(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskRep, err := NewReporter(wsGuard, nil, fixedClock{now: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extremeJSON := `{"schema_version":1,"fqbn":"esp32:esp32:esp32","flash":{"used_bytes":100,"max_bytes":1000,"used_pct":1e307,"source":"sections"},"ram":{"used_bytes":10,"max_bytes":100,"used_pct":10,"source":"sections"}}`
+	if err := os.WriteFile(filepath.Join(buildDir, SnapshotFilename), []byte(extremeJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diskRep.ReadCached(buildDir); !domain.IsCode(err, domain.ErrParseJSON) {
+		t.Fatalf("ReadCached(1e307 used_pct) err = %v, want PARSE_JSON_ERROR", err)
+	}
+	afterExtreme, err := diskRep.ComputeAndPersist(ComputeRequest{
+		FQBN:      "esp32:esp32:esp32",
+		BuildPath: buildDir,
+		Sections:  []SectionSize{{Name: "text", Size: 200, MaxSize: 1000}},
+	})
+	if err != nil {
+		t.Fatalf("ComputeAndPersist(extreme prev) error = %v", err)
+	}
+	if len(afterExtreme.Warnings) == 0 || afterExtreme.Flash.DeltaPct != nil {
+		t.Fatalf("expected warning and nil delta after extreme persisted used_pct, got %+v", afterExtreme)
+	}
+
+	// resolveReadBuildDir must propagate non-ErrWorkspaceEscape error from extra root immediately.
+	extra := t.TempDir()
+	extraFile := filepath.Join(extra, "regular.txt")
+	if err := os.WriteFile(extraFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extraGuard, err := fsguard.NewReadOnlyRootGuard(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repWithExtra, err := NewReporter(wsGuard, []*fsguard.ReadOnlyRootGuard{extraGuard}, nil, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repWithExtra.ReadCached(extraFile); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("ReadCached(regular file in extra root) err = %v, want VALIDATION_ERROR", err)
+	}
+}

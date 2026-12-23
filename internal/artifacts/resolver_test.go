@@ -533,6 +533,9 @@ func TestResolver_SourceFileCapAndManifestWriteCap(t *testing.T) {
 	})
 
 	t.Run("sketch exceeding maxSourceFiles rejected with ErrValidation", func(t *testing.T) {
+		if artifacts.DefaultMaxSourceFiles != 4096 {
+			t.Fatalf("DefaultMaxSourceFiles = %d, want 4096", artifacts.DefaultMaxSourceFiles)
+		}
 		ws := t.TempDir()
 		sketchDir := filepath.Join(ws, "huge-sketch")
 		buildDir := filepath.Join(ws, ".arduino-mcp", "build", "huge")
@@ -541,8 +544,8 @@ func TestResolver_SourceFileCapAndManifestWriteCap(t *testing.T) {
 		}
 		writeFakeELF(t, filepath.Join(buildDir, "huge-sketch.ino.elf"), "elf-payload")
 
-		// Create 4097 tracked header files (> 4096 cap).
-		for i := 0; i < 4097; i++ {
+		// Create 17 tracked header files (> configured cap of 16).
+		for i := 0; i < 17; i++ {
 			p := filepath.Join(sketchDir, fmt.Sprintf("f%04d.h", i))
 			if err := os.WriteFile(p, []byte("//\n"), 0o644); err != nil {
 				t.Fatal(err)
@@ -553,21 +556,21 @@ func TestResolver_SourceFileCapAndManifestWriteCap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resolver := artifacts.NewResolver(guard, nil, nil)
+		resolver := artifacts.NewResolver(guard, nil, nil, artifacts.WithMaxSourceFiles(16))
 
 		if _, err := resolver.RecordManifest(context.Background(), artifacts.RecordManifestRequest{
 			SketchDir: sketchDir,
 			BuildPath: buildDir,
 			FQBN:      "esp32:esp32:esp32",
 		}); !domain.IsCode(err, domain.ErrValidation) {
-			t.Fatalf("RecordManifest(>4096 source files) = %v, want ErrValidation", err)
+			t.Fatalf("RecordManifest(>16 source files) = %v, want ErrValidation", err)
 		}
 
 		if _, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
 			SketchDir: sketchDir,
 			BuildPath: buildDir,
 		}); !domain.IsCode(err, domain.ErrValidation) {
-			t.Fatalf("Resolve(>4096 source files) = %v, want ErrValidation", err)
+			t.Fatalf("Resolve(>16 source files) = %v, want ErrValidation", err)
 		}
 	})
 }

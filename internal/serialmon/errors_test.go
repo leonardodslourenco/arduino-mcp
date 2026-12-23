@@ -183,3 +183,11 @@ func TestClassifyPortError_FileNotFoundNotMisclassified(t *testing.T) {
 		t.Fatalf("expected ErrPortNotFound, got %v", got)
 	}
 }
+
+func TestTruncateForDetail_UTF8Safe(t *testing.T) {
+	s := "abcédef" // 'é' occupies bytes 3..4
+	got := truncateForDetail(s, 4)
+	if got != "abc..." {
+		t.Fatalf("truncateForDetail(%q, 4) = %q, want %q", s, got, "abc...")
+	}
+}

@@ -25,9 +25,13 @@ var (
 	shortChipRe   = regexp.MustCompile(`(?i)(?:^|[_-])(s2|s3|c2|c3|c5|c6|h2|p4)(?:[_-]|$)`)
 )
 
+const maxExceptionFieldBytes = 1024
+
 type crashBlock struct {
-	startLine int
-	lines     []string
+	startLine      int
+	lines          []string
+	hasHeapCorrupt bool
+	hasIntWDT      bool
 }
 
 // Parse extracts structured crash metadata and deduplicated candidate addresses from
@@ -45,6 +49,9 @@ func Parse(rawLog string, opts ParseOptions) (*ParsedCrash, error) {
 	text := rawLog
 	if len(text) > MaxCrashLogBytes {
 		text = text[len(text)-MaxCrashLogBytes:]
+		for len(text) > 0 && !utf8.RuneStart(text[0]) {
+			text = text[1:]
+		}
 		if idx := strings.IndexAny(text, "\r\n"); idx >= 0 && idx < len(text)-1 {
 			text = text[idx+1:]
 		}
@@ -109,7 +116,9 @@ func Parse(rawLog string, opts ParseOptions) (*ParsedCrash, error) {
 		parsed.Arch = archFromChipHint(parsed.ChipHint)
 	}
 
-	// Cap and normalize candidate addresses.
+	// Cap and normalize candidate addresses and bounded diagnostic fields.
+	parsed.ExceptionReason = boundExcerpt(parsed.ExceptionReason, maxExceptionFieldBytes)
+	parsed.ExceptionDetail = boundExcerpt(parsed.ExceptionDetail, maxExceptionFieldBytes)
 	parsed.Addresses = finalizeAddresses(parsed.Addresses, parsed)
 	if len(parsed.Addresses) == 0 && parsed.AddressSource != AddressSourceNone {
 		parsed.AddressSource = AddressSourceNone
@@ -234,14 +243,25 @@ func segmentCrashBlocks(lines []string) []crashBlock {
 
 		if isPrimaryCrashStart(trimmed) {
 			// Avoid splitting a compound crash when secondary banners (e.g. assert failed after CORRUPT HEAP) appear.
-			if current != nil && shouldMergeIntoCurrent(current.lines, trimmed) {
+			if current != nil && shouldMergeIntoCurrent(current, trimmed) {
 				current.lines = append(current.lines, line)
+				if !current.hasHeapCorrupt && heapCorruptRe.MatchString(trimmed) {
+					current.hasHeapCorrupt = true
+				}
+				if !current.hasIntWDT && intWDTRe.MatchString(trimmed) {
+					current.hasIntWDT = true
+				}
 				continue
 			}
 			if current != nil {
 				flush()
 			}
-			current = &crashBlock{startLine: i, lines: []string{line}}
+			current = &crashBlock{
+				startLine:      i,
+				lines:          []string{line},
+				hasHeapCorrupt: strings.Contains(strings.ToUpper(trimmed), "CORRUPT HEAP:") && heapCorruptRe.MatchString(trimmed),
+				hasIntWDT:      strings.Contains(strings.ToLower(trimmed), "interrupt wdt") && intWDTRe.MatchString(trimmed),
+			}
 			continue
 		}
 
@@ -252,6 +272,12 @@ func segmentCrashBlocks(lines []string) []crashBlock {
 
 		if current != nil {
 			current.lines = append(current.lines, line)
+			if !current.hasHeapCorrupt && strings.Contains(strings.ToUpper(trimmed), "CORRUPT HEAP:") && heapCorruptRe.MatchString(trimmed) {
+				current.hasHeapCorrupt = true
+			}
+			if !current.hasIntWDT && strings.Contains(strings.ToLower(trimmed), "interrupt wdt") && intWDTRe.MatchString(trimmed) {
+				current.hasIntWDT = true
+			}
 		}
 	}
 	flush()
@@ -259,34 +285,30 @@ func segmentCrashBlocks(lines []string) []crashBlock {
 }
 
 func isPrimaryCrashStart(trimmed string) bool {
-	return strings.Contains(trimmed, "Guru Meditation Error:") ||
-		esp8266ExcRe.MatchString(trimmed) ||
-		isWatchdogOrBannerStart(trimmed)
+	if strings.Contains(trimmed, "Guru Meditation Error:") {
+		return true
+	}
+	if strings.Contains(trimmed, "Exception") && esp8266ExcRe.MatchString(trimmed) {
+		return true
+	}
+	return isWatchdogOrBannerStart(trimmed)
 }
 
-func shouldMergeIntoCurrent(currentLines []string, trimmed string) bool {
+func shouldMergeIntoCurrent(current *crashBlock, trimmed string) bool {
 	// CORRUPT HEAP: is often immediately followed by assert failed: in ESP-IDF.
-	if assertFailedRe.MatchString(trimmed) || assertionQuotedRe.MatchString(trimmed) {
-		for _, l := range currentLines {
-			if heapCorruptRe.MatchString(l) {
-				return true
-			}
-		}
+	if current.hasHeapCorrupt && (assertFailedRe.MatchString(trimmed) || assertionQuotedRe.MatchString(trimmed)) {
+		return true
 	}
 	// Guru Meditation Error carrying Interrupt wdt timeout after standalone Interrupt wdt banner.
-	if guruHeaderRe.MatchString(trimmed) {
-		for _, l := range currentLines {
-			if intWDTRe.MatchString(l) {
-				return true
-			}
-		}
+	if current.hasIntWDT && guruHeaderRe.MatchString(trimmed) {
+		return true
 	}
 	return false
 }
 
 func isStandaloneCrashStart(trimmed string) bool {
-	return abortPCRegex.MatchString(trimmed) ||
-		coreDumpHdrRe.MatchString(trimmed) ||
+	return (strings.Contains(trimmed, "abort()") && abortPCRegex.MatchString(trimmed)) ||
+		(strings.Contains(trimmed, "register dump:") && coreDumpHdrRe.MatchString(trimmed)) ||
 		strings.Contains(trimmed, "Backtrace:") ||
 		strings.Contains(trimmed, ">>>stack>>>")
 }
@@ -294,23 +316,24 @@ func isStandaloneCrashStart(trimmed string) bool {
 func isBlockEndLine(trimmed string) bool {
 	return strings.HasPrefix(trimmed, "Rebooting...") ||
 		strings.HasPrefix(trimmed, "ESP-ROM:") ||
-		etsBootRegex.MatchString(trimmed) ||
-		rstBootRegex.MatchString(trimmed)
+		(strings.HasPrefix(trimmed, "ets ") && etsBootRegex.MatchString(trimmed)) ||
+		(strings.HasPrefix(trimmed, "rst:0x") && rstBootRegex.MatchString(trimmed))
 }
 
 func detectESPRomChip(lines []string, blockStart, blockLen int) string {
+	end := blockStart + blockLen
+	if end > len(lines) {
+		end = len(lines)
+	}
 	// Prefer ESP-ROM marker inside or closest before the selected crash block.
-	for i := blockStart + blockLen - 1; i >= 0; i-- {
-		if i >= len(lines) {
-			continue
-		}
+	for i := end - 1; i >= 0; i-- {
 		if m := espROMRegex.FindStringSubmatch(lines[i]); len(m) >= 2 {
 			return strings.ToLower(m[1])
 		}
 	}
-	// Fallback to any ESP-ROM marker in the log.
-	for _, line := range lines {
-		if m := espROMRegex.FindStringSubmatch(line); len(m) >= 2 {
+	// Fallback to any ESP-ROM marker after the selected block.
+	for i := end; i < len(lines); i++ {
+		if m := espROMRegex.FindStringSubmatch(lines[i]); len(m) >= 2 {
 			return strings.ToLower(m[1])
 		}
 	}

@@ -32,7 +32,9 @@ const (
 	// DefaultCriticalPct is the default utilization percentage critical threshold.
 	DefaultCriticalPct = 90.0
 
-	maxSnapshotBytes = 1 * 1024 * 1024
+	maxSnapshotBytes      = 1 * 1024 * 1024
+	maxPersistedUsedPct   = 1e6
+	compilerOutTailWindow = 16 * 1024
 )
 
 // Status represents threshold health for Flash/RAM utilization.
@@ -170,15 +172,20 @@ func (r *Reporter) Compute(req ComputeRequest) (*Snapshot, error) {
 
 	flash, ram := aggregateSections(req.Sections)
 	if req.CompilerOut != "" {
+		tail := req.CompilerOut
+		hasTail := len(req.CompilerOut) > compilerOutTailWindow
+		if hasTail {
+			tail = req.CompilerOut[len(req.CompilerOut)-compilerOutTailWindow:]
+		}
 		if flash.Source == "none" || flash.MaxBytes <= 0 {
-			if used, max, ok := parseUsageRegex(flashOutRegex, req.CompilerOut); ok {
+			if used, max, ok := parseUsageRegexWithTail(flashOutRegex, tail, req.CompilerOut, hasTail); ok {
 				flash.UsedBytes = used
 				flash.MaxBytes = max
 				flash.Source = "compiler_out"
 			}
 		}
 		if ram.Source == "none" || ram.MaxBytes <= 0 {
-			if used, max, ok := parseUsageRegex(ramOutRegex, req.CompilerOut); ok {
+			if used, max, ok := parseUsageRegexWithTail(ramOutRegex, tail, req.CompilerOut, hasTail); ok {
 				ram.UsedBytes = used
 				ram.MaxBytes = max
 				ram.Source = "compiler_out"
@@ -215,18 +222,21 @@ func aggregateSections(sections []SectionSize) (flash, ram Usage) {
 	hasRAM := false
 
 	for _, s := range sections {
+		if s.Size < 0 {
+			continue
+		}
 		name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s.Name)), ".")
 		switch {
 		case isFlashSection(name):
 			hasFlash = true
 			flash.UsedBytes += s.Size
-			if s.MaxSize > flash.MaxBytes {
+			if s.MaxSize > 0 && s.MaxSize > flash.MaxBytes {
 				flash.MaxBytes = s.MaxSize
 			}
 		case isRAMSection(name):
 			hasRAM = true
 			ram.UsedBytes += s.Size
-			if s.MaxSize > ram.MaxBytes {
+			if s.MaxSize > 0 && s.MaxSize > ram.MaxBytes {
 				ram.MaxBytes = s.MaxSize
 			}
 		}
@@ -244,17 +254,25 @@ func isFlashSection(lowerName string) bool {
 	return lowerName == "text" ||
 		lowerName == "flash" ||
 		lowerName == "irom" ||
+		lowerName == "rodata" ||
+		strings.Contains(lowerName, "rodata") ||
 		strings.Contains(lowerName, "flash") ||
 		strings.Contains(lowerName, "program")
 }
 
 func isRAMSection(lowerName string) bool {
+	if strings.Contains(lowerName, "rodata") {
+		return false
+	}
 	return lowerName == "data" ||
 		lowerName == "dram" ||
 		lowerName == "ram" ||
 		lowerName == "bss" ||
+		lowerName == "iram_data" ||
+		strings.HasPrefix(lowerName, "dram") ||
 		strings.Contains(lowerName, "dynamic") ||
-		strings.Contains(lowerName, "data")
+		strings.Contains(lowerName, "sram") ||
+		strings.HasSuffix(lowerName, "_data")
 }
 
 func finalizeUsage(u *Usage, cfg Config) {
@@ -296,6 +314,15 @@ func worstStatus(a, b Status) Status {
 	return b
 }
 
+func parseUsageRegexWithTail(re *regexp.Regexp, tail, full string, hasTail bool) (used, max int64, ok bool) {
+	if hasTail {
+		if u, mx, matched := parseUsageRegex(re, tail); matched {
+			return u, mx, true
+		}
+	}
+	return parseUsageRegex(re, full)
+}
+
 func parseUsageRegex(re *regexp.Regexp, compilerOut string) (used, max int64, ok bool) {
 	m := re.FindStringSubmatch(compilerOut)
 	if len(m) != 3 {
@@ -334,7 +361,7 @@ func (r *Reporter) ComputeAndPersist(req ComputeRequest) (*Snapshot, error) {
 	}
 
 	snapPath := filepath.Join(buildAbs, SnapshotFilename)
-	prev, found, readErr := readSnapshot(snapPath)
+	prev, found, readErr := readSnapshot(buildAbs)
 	if readErr != nil {
 		// Security/type failures (symlink escape, non-regular file) must fail loudly.
 		if domain.IsCode(readErr, domain.ErrWorkspaceEscape) || domain.IsCode(readErr, domain.ErrValidation) {
@@ -364,7 +391,7 @@ func (r *Reporter) ReadCached(buildPath string) (*Snapshot, error) {
 	}
 
 	snapPath := filepath.Join(buildAbs, SnapshotFilename)
-	snap, found, err := readSnapshot(snapPath)
+	snap, found, err := readSnapshot(buildAbs)
 	if err != nil {
 		return nil, err
 	}
@@ -398,6 +425,9 @@ func (r *Reporter) resolveReadBuildDir(rawPath string) (string, error) {
 		if err == nil {
 			return resolved, nil
 		}
+		if !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+			return "", err
+		}
 	}
 	return "", wsErr
 }
@@ -409,8 +439,13 @@ func applyDelta(cur *Usage, prev Usage) {
 	delta := cur.UsedBytes - prev.UsedBytes
 	cur.DeltaBytes = &delta
 	if cur.MaxBytes > 0 && prev.MaxBytes > 0 {
-		dp := math.Round((cur.UsedPct-prev.UsedPct)*100) / 100
-		cur.DeltaPct = &dp
+		diff := cur.UsedPct - prev.UsedPct
+		if !math.IsNaN(diff) && !math.IsInf(diff, 0) {
+			dp := math.Round(diff*100) / 100
+			if !math.IsNaN(dp) && !math.IsInf(dp, 0) {
+				cur.DeltaPct = &dp
+			}
+		}
 	}
 }
 
@@ -445,33 +480,80 @@ func validateSnapshotPathEntry(snapPath string) (bool, error) {
 	return true, nil
 }
 
-func readSnapshot(snapPath string) (*Snapshot, bool, error) {
-	exists, err := validateSnapshotPathEntry(snapPath)
-	if err != nil {
-		return nil, false, err
-	}
-	if !exists {
-		return nil, false, nil
-	}
-
-	f, err := os.Open(snapPath)
+func readSnapshot(buildAbs string) (*Snapshot, bool, error) {
+	snapPath := filepath.Join(buildAbs, SnapshotFilename)
+	root, err := os.OpenRoot(buildAbs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
-		return nil, false, domain.WrapError(domain.ErrValidation, "failed to open memory snapshot", "", err)
+		return nil, false, domain.WrapError(
+			domain.ErrValidation,
+			fmt.Sprintf("failed to open build directory for memory snapshot %q", snapPath),
+			"Verify build directory permissions.",
+			err,
+		)
 	}
-	defer f.Close()
+	defer root.Close()
 
-	fi, err := f.Stat()
+	linfo, err := root.Lstat(SnapshotFilename)
 	if err != nil {
-		return nil, false, domain.WrapError(domain.ErrValidation, "failed to stat memory snapshot", "", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, domain.WrapError(
+			domain.ErrValidation,
+			fmt.Sprintf("failed to inspect memory snapshot path %q", snapPath),
+			"Verify build directory permissions.",
+			err,
+		)
 	}
-	if !fi.Mode().IsRegular() {
+	mode := linfo.Mode()
+	if mode&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return nil, false, domain.NewError(
+			domain.ErrWorkspaceEscape,
+			fmt.Sprintf("memory snapshot path %q must not be a symlink or reparse point", snapPath),
+			"Remove the symlink or junction at .arduino-mcp-memory.json and recompile.",
+		)
+	}
+	if !mode.IsRegular() {
 		return nil, false, domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("memory snapshot path %q is not a regular file", snapPath),
 			"Remove the non-regular entry at .arduino-mcp-memory.json and recompile.",
+		)
+	}
+
+	f, err := openRootRegularNoFollow(root, SnapshotFilename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, domain.WrapError(
+			domain.ErrWorkspaceEscape,
+			fmt.Sprintf("memory snapshot path %q failed safe root-confined open", snapPath),
+			"Ensure .arduino-mcp-memory.json is a regular file and not a symlink or reparse point.",
+			err,
+		)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, false, domain.WrapError(domain.ErrValidation, "failed to stat memory snapshot", "", err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, false, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("memory snapshot path %q is not a regular file", snapPath),
+			"Remove the non-regular entry at .arduino-mcp-memory.json and recompile.",
+		)
+	}
+	if !os.SameFile(linfo, finfo) {
+		return nil, false, domain.NewError(
+			domain.ErrWorkspaceEscape,
+			fmt.Sprintf("memory snapshot path %q changed while opening", snapPath),
+			"Ensure no concurrent process replaces .arduino-mcp-memory.json during reads.",
 		)
 	}
 
@@ -503,7 +585,18 @@ func readSnapshot(snapPath string) (*Snapshot, bool, error) {
 			"Recompile via sketch_compile to regenerate .arduino-mcp-memory.json.",
 		)
 	}
+	if !isValidPersistedPct(snap.Flash.UsedPct) || !isValidPersistedPct(snap.RAM.UsedPct) {
+		return nil, false, domain.NewError(
+			domain.ErrParseJSON,
+			"memory snapshot contains non-finite or out-of-range used_pct",
+			"Recompile via sketch_compile to regenerate .arduino-mcp-memory.json.",
+		)
+	}
 	return &snap, true, nil
+}
+
+func isValidPersistedPct(pct float64) bool {
+	return !math.IsNaN(pct) && !math.IsInf(pct, 0) && math.Abs(pct) <= maxPersistedUsedPct
 }
 
 func writeSnapshotAtomic(buildAbs, snapPath string, snap *Snapshot) error {

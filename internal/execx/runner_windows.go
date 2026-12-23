@@ -6,10 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 var (
@@ -30,34 +36,45 @@ const (
 	errInvalidParameter                    = syscall.Errno(87)
 )
 
-type jobObjectBasicLimitInformation struct {
-	PerProcessUserTimeLimit int64
-	PerJobUserTimeLimit     int64
-	LimitFlags              uint32
-	MinimumWorkingSetSize   uintptr
-	MaximumWorkingSetSize   uintptr
-	ActiveProcessLimit      uint32
-	Affinity                uintptr
-	PriorityClass           uint32
-	SchedulingClass         uint32
+var disallowedScriptExtensions = map[string]struct{}{
+	".bat": {},
+	".cmd": {},
+	".ps1": {},
+	".vbs": {},
+	".vbe": {},
+	".js":  {},
+	".jse": {},
+	".wsf": {},
+	".wsh": {},
+	".hta": {},
+	".scr": {},
 }
 
-type ioCounters struct {
-	ReadOperationCount  uint64
-	WriteOperationCount uint64
-	OtherOperationCount uint64
-	ReadTransferCount   uint64
-	WriteTransferCount  uint64
-	OtherTransferCount  uint64
+func validateBinaryTarget(binary string) error {
+	if err := checkScriptExtension(binary); err != nil {
+		return err
+	}
+	if filepath.Ext(binary) == "" || !strings.ContainsAny(binary, `/\`) {
+		resolved, _ := exec.LookPath(binary)
+		if resolved != "" {
+			if extErr := checkScriptExtension(resolved); extErr != nil {
+				return extErr
+			}
+		}
+	}
+	return nil
 }
 
-type jobObjectExtendedLimitInformation struct {
-	BasicLimitInformation jobObjectBasicLimitInformation
-	IoInfo                ioCounters
-	ProcessMemoryLimit    uintptr
-	JobMemoryLimit        uintptr
-	PeakProcessMemoryUsed uintptr
-	PeakJobMemoryUsed     uintptr
+func checkScriptExtension(target string) error {
+	ext := strings.ToLower(filepath.Ext(target))
+	if _, forbidden := disallowedScriptExtensions[ext]; forbidden {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("script/batch execution via %q (%s) is forbidden", binaryBaseName(target), ext),
+			"Invoke the compiled native executable directly without a batch or script shim.",
+		)
+	}
+	return nil
 }
 
 func createKillOnCloseJob() (syscall.Handle, error) {
@@ -67,7 +84,7 @@ func createKillOnCloseJob() (syscall.Handle, error) {
 	}
 	handle := syscall.Handle(r1)
 
-	var info jobObjectExtendedLimitInformation
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
 
 	r2, _, setErr := procSetInformationJobObj.Call(

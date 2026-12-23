@@ -21,6 +21,7 @@ const (
 	defaultUnixReleaseGrace    = 50 * time.Millisecond
 	defaultReaderWaitTimeout   = 2 * time.Second
 	defaultPostResetSettle     = 300 * time.Millisecond
+	maxClosedSessions          = 64
 )
 
 var defaultResumeBackoff = []time.Duration{
@@ -155,6 +156,7 @@ type portSession struct {
 	key              string
 	rawPort          string
 	retired          bool
+	lastUsedSeq      uint64
 	state            domain.PortState
 	baudRate         int
 	dataBits         int
@@ -183,9 +185,10 @@ type PortCoordinator struct {
 	postResetSettle   time.Duration
 	resumeBackoff     []time.Duration
 
-	mu       sync.Mutex
-	closing  bool
-	sessions map[string]*portSession
+	mu            sync.Mutex
+	closing       bool
+	sessionUseSeq uint64
+	sessions      map[string]*portSession
 }
 
 // NewPortCoordinator constructs a PortCoordinator using opener and optional settings.
@@ -219,6 +222,9 @@ func NewPortCoordinator(opener SerialOpener, opts ...CoordinatorOption) *PortCoo
 
 // StartMonitor transitions a closed port to monitoring and launches its reader goroutine.
 func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (PortStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if c.opener == nil {
 		return PortStatus{}, domain.NewError(domain.ErrInternal, "serial opener is not configured", "")
 	}
@@ -244,7 +250,6 @@ func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (P
 	var sessionCtx context.Context
 	var cancel context.CancelFunc
 	var readerDone chan struct{}
-	var buf *RingBuffer
 
 	for {
 		c.mu.Lock()
@@ -258,6 +263,7 @@ func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (P
 		}
 		s = c.sessions[key]
 		if s == nil {
+			c.evictClosedSessionsLocked(key)
 			s = &portSession{
 				key:     key,
 				rawPort: openCfg.Port,
@@ -265,6 +271,8 @@ func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (P
 			}
 			c.sessions[key] = s
 		}
+		c.sessionUseSeq++
+		useSeq := c.sessionUseSeq
 		s.mu.Lock()
 		c.mu.Unlock()
 
@@ -280,7 +288,6 @@ func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (P
 
 		sessionCtx, cancel = context.WithCancel(context.Background())
 		readerDone = make(chan struct{})
-		buf = NewRingBuffer(c.bufCfg)
 
 		s.rawPort = openCfg.Port
 		s.state = domain.PortStateMonitoring
@@ -288,13 +295,32 @@ func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (P
 		s.dataBits = openCfg.DataBits
 		s.monitorStartedAt = c.clock.Now()
 		s.lastErr = nil
-		s.buf = buf
+		s.lastUsedSeq = useSeq
 		s.cancel = cancel
 		s.readerDone = readerDone
 		s.port = nil
 		s.mu.Unlock()
 		break
 	}
+
+	openCompleted := false
+	defer func() {
+		if openCompleted {
+			return
+		}
+		// Never swallow panics from opener.Open; reset session state back to closed cleanly.
+		cancel()
+		close(readerDone)
+		s.mu.Lock()
+		if !s.retired && s.readerDone == readerDone {
+			s.state = domain.PortStateClosed
+			s.cancel = nil
+			s.readerDone = nil
+			s.port = nil
+			s.lastErr = domain.NewError(domain.ErrInternal, "serial monitor open aborted unexpectedly (panic)", "")
+		}
+		s.mu.Unlock()
+	}()
 
 	// Tie open cancellation to both caller ctx and sessionCtx (so StopMonitor/CloseAll can abort).
 	openCtx, stopOpenCancel := context.WithCancel(ctx)
@@ -316,6 +342,7 @@ func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (P
 			s.lastErr = classified
 		}
 		s.mu.Unlock()
+		openCompleted = true
 		return PortStatus{}, classified
 	}
 
@@ -332,13 +359,18 @@ func (c *PortCoordinator) StartMonitor(ctx context.Context, req StartRequest) (P
 		cancel()
 		_ = port.Close()
 		close(readerDone)
+		openCompleted = true
 		return PortStatus{}, context.Canceled
 	}
+	buf := NewRingBuffer(c.bufCfg)
+	s.buf = buf
 	s.port = port
 	s.monitorStartedAt = c.clock.Now()
-	st := statusFromSessionLocked(s, c.clock.Now())
+	st := statusSnapshotLocked(s)
 	s.mu.Unlock()
+	openCompleted = true
 
+	st.Buffer = flushAndStats(buf, c.clock.Now())
 	go c.readLoop(s, sessionCtx, port, buf, openCfg.Port, readerDone)
 	return st, nil
 }
@@ -368,10 +400,45 @@ func (c *PortCoordinator) ReadMonitor(req ReadRequest) (ReadResult, error) {
 	return buf.Read(req.Since, req.Limit), nil
 }
 
+// ReadLatest flushes any idle partial line and returns the latest limit entries for portName.
+func (c *PortCoordinator) ReadLatest(portName string, limit int) (ReadResult, error) {
+	key, err := fsguard.NormalizePortKey(portName)
+	if err != nil {
+		return ReadResult{}, err
+	}
+	c.mu.Lock()
+	s := c.sessions[key]
+	if s == nil {
+		c.mu.Unlock()
+		return ReadResult{}, nil
+	}
+	s.mu.Lock()
+	buf := s.buf
+	s.mu.Unlock()
+	c.mu.Unlock()
+
+	if buf == nil {
+		return ReadResult{}, nil
+	}
+	buf.FlushIfIdle(c.clock.Now())
+	entries := buf.SnapshotLines(limit)
+	stats := buf.Stats()
+	res := ReadResult{
+		Entries:         entries,
+		NextCursor:      stats.LastSeq,
+		OldestAvailable: stats.OldestSeq,
+		DroppedEntries:  stats.DroppedEntries,
+	}
+	return res, nil
+}
+
 // StopMonitor deterministically stops a monitoring session and closes its OS handle.
 // Stopping an already-closed port is idempotent; stopping a releasing/uploading port
 // fast-fails with ErrPortBusyInState.
 func (c *PortCoordinator) StopMonitor(ctx context.Context, portName string) (PortStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key, err := fsguard.NormalizePortKey(portName)
 	if err != nil {
 		return PortStatus{}, err
@@ -392,8 +459,10 @@ func (c *PortCoordinator) StopMonitor(ctx context.Context, portName string) (Por
 
 	switch s.state {
 	case domain.PortStateClosed:
-		st := statusFromSessionLocked(s, c.clock.Now())
+		st := statusSnapshotLocked(s)
+		buf := s.buf
 		s.mu.Unlock()
+		st.Buffer = flushAndStats(buf, c.clock.Now())
 		return st, nil
 	case domain.PortStateReleasing, domain.PortStateUploading:
 		state := s.state
@@ -413,8 +482,10 @@ func (c *PortCoordinator) StopMonitor(ctx context.Context, portName string) (Por
 				s.lastErr = waitErr
 			}
 		}
-		st := statusFromSessionLocked(s, c.clock.Now())
+		st := statusSnapshotLocked(s)
+		rb := s.buf
 		s.mu.Unlock()
+		st.Buffer = flushAndStats(rb, c.clock.Now())
 		return st, waitErr
 	default:
 		state := s.state
@@ -428,6 +499,9 @@ func (c *PortCoordinator) StopMonitor(ctx context.Context, portName string) (Por
 // any open/close probe, invokes fn with zero mutexes held, and optionally resumes
 // monitoring after post-reset settling and bounded retry backoff.
 func (c *PortCoordinator) WithUploadLock(ctx context.Context, req UploadLockRequest, fn func(context.Context) (UploadOutcome, error)) (UploadLockResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if fn == nil {
 		return UploadLockResult{}, domain.NewError(domain.ErrValidation, "upload callback must not be nil", "")
 	}
@@ -457,6 +531,7 @@ func (c *PortCoordinator) WithUploadLock(ctx context.Context, req UploadLockRequ
 		}
 		s = c.sessions[key]
 		if s == nil {
+			c.evictClosedSessionsLocked(key)
 			s = &portSession{
 				key:     key,
 				rawPort: req.Port,
@@ -464,6 +539,8 @@ func (c *PortCoordinator) WithUploadLock(ctx context.Context, req UploadLockRequ
 			}
 			c.sessions[key] = s
 		}
+		c.sessionUseSeq++
+		useSeq := c.sessionUseSeq
 		s.mu.Lock()
 		c.mu.Unlock()
 
@@ -471,6 +548,7 @@ func (c *PortCoordinator) WithUploadLock(ctx context.Context, req UploadLockRequ
 			s.mu.Unlock()
 			continue
 		}
+		s.lastUsedSeq = useSeq
 		switch s.state {
 		case domain.PortStateReleasing, domain.PortStateUploading:
 			state := s.state
@@ -761,23 +839,38 @@ func (c *PortCoordinator) Status(portName string) PortStatus {
 		}
 	}
 	s.mu.Lock()
-	st := statusFromSessionLocked(s, c.clock.Now())
+	st := statusSnapshotLocked(s)
+	buf := s.buf
 	s.mu.Unlock()
 	c.mu.Unlock()
+	st.Buffer = flushAndStats(buf, c.clock.Now())
 	return st
 }
 
 // ListStates returns snapshots of all tracked ports sorted by normalized key.
 func (c *PortCoordinator) ListStates() []PortStatus {
+	type pending struct {
+		status PortStatus
+		buf    *RingBuffer
+	}
 	now := c.clock.Now()
 	c.mu.Lock()
-	out := make([]PortStatus, 0, len(c.sessions))
+	items := make([]pending, 0, len(c.sessions))
 	for _, s := range c.sessions {
 		s.mu.Lock()
-		out = append(out, statusFromSessionLocked(s, now))
+		items = append(items, pending{
+			status: statusSnapshotLocked(s),
+			buf:    s.buf,
+		})
 		s.mu.Unlock()
 	}
 	c.mu.Unlock()
+
+	out := make([]PortStatus, len(items))
+	for i, it := range items {
+		it.status.Buffer = flushAndStats(it.buf, now)
+		out[i] = it.status
+	}
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].NormalizedKey < out[j].NormalizedKey
@@ -821,19 +914,21 @@ func (c *PortCoordinator) Diagnose(portName string) DiagnoseReport {
 		MonitorStartedAt: startedAt,
 	}
 	if buf != nil {
-		buf.FlushIfIdle(now)
-		stats := buf.Stats()
-		input.LastByteAt = stats.LastByteAt
-		input.TotalBytes = stats.TotalBytes
-		input.Entries = buf.SnapshotLines(0)
-		input.RawTail = buf.RawTail()
-		input.RawTailWrapped = buf.RawTailWrapped()
+		snap := buf.DiagnosticSnapshot(now)
+		input.LastByteAt = snap.Stats.LastByteAt
+		input.TotalBytes = snap.Stats.TotalBytes
+		input.Entries = snap.Entries
+		input.RawTail = snap.RawTail
+		input.RawTailWrapped = snap.RawTailWrapped
 	}
 	return Analyze(rawPort, c.heuristicsCfg, input)
 }
 
 // CloseAll prevents new operations and concurrently stops and closes all active sessions.
 func (c *PortCoordinator) CloseAll(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.mu.Lock()
 	c.closing = true
 	sessions := make([]*portSession, 0, len(c.sessions))
@@ -1019,7 +1114,48 @@ func detachReaderLocked(s *portSession) (context.CancelFunc, SerialPort, chan st
 	return cancel, port, readerDone, buf
 }
 
-func statusFromSessionLocked(s *portSession, now time.Time) PortStatus {
+func (c *PortCoordinator) evictClosedSessionsLocked(keepKey string) {
+	if len(c.sessions) < maxClosedSessions {
+		return
+	}
+	type idleCandidate struct {
+		key string
+		seq uint64
+		s   *portSession
+	}
+	var closed []idleCandidate
+	for k, sess := range c.sessions {
+		if k == keepKey {
+			continue
+		}
+		sess.mu.Lock()
+		isIdleClosed := sess.state == domain.PortStateClosed && sess.port == nil && sess.readerDone == nil
+		seq := sess.lastUsedSeq
+		sess.mu.Unlock()
+		if isIdleClosed {
+			closed = append(closed, idleCandidate{key: k, seq: seq, s: sess})
+		}
+	}
+	if len(closed) < maxClosedSessions {
+		return
+	}
+	sort.Slice(closed, func(i, j int) bool {
+		return closed[i].seq < closed[j].seq
+	})
+	toEvict := len(closed) - maxClosedSessions + 1
+	for i := 0; i < toEvict; i++ {
+		cand := closed[i]
+		cand.s.mu.Lock()
+		stillClosed := cand.s.state == domain.PortStateClosed && cand.s.port == nil && cand.s.readerDone == nil
+		if stillClosed {
+			cand.s.retired = true
+			delete(c.sessions, cand.key)
+		}
+		cand.s.mu.Unlock()
+	}
+}
+
+func statusSnapshotLocked(s *portSession) PortStatus {
 	st := PortStatus{
 		Port:             s.rawPort,
 		NormalizedKey:    s.key,
@@ -1030,11 +1166,15 @@ func statusFromSessionLocked(s *portSession, now time.Time) PortStatus {
 	if s.lastErr != nil {
 		st.LastError = s.lastErr.Error()
 	}
-	if s.buf != nil {
-		s.buf.FlushIfIdle(now)
-		st.Buffer = s.buf.Stats()
-	}
 	return st
+}
+
+func flushAndStats(buf *RingBuffer, now time.Time) BufferStats {
+	if buf == nil {
+		return BufferStats{}
+	}
+	buf.FlushIfIdle(now)
+	return buf.Stats()
 }
 
 func portBusyError(port string, state domain.PortState, op string) *domain.DoctorError {
