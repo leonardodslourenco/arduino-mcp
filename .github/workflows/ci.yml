@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan secrets with gitleaks
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  verify:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Verify Git hook executable bits
+        if: runner.os == 'Linux'
+        shell: bash
+        run: test -x .githooks/pre-commit && test -x .githooks/pre-push
+
+      - name: Check formatting (gofmt)
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Build (CGO_ENABLED=0)
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+
+      - name: Static analysis (go vet)
+        shell: bash
+        run: |
+          go vet ./...
+          go vet -tags=integration ./...
+
+      - name: Test suite (Unix with race detector)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: go test -race -count=1 -timeout 5m ./...
+
+      - name: Test suite (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: go test -count=1 -timeout 5m ./...
+
+      - name: Vulnerability scan (govulncheck)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

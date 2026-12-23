@@ -1,0 +1,19 @@
+#!/bin/sh
+# Pure POSIX Git pre-push guard (no Python required).
+# Blocks direct pushes to protected branches (main/master).
+
+set -eu
+
+while IFS=' ' read -r _local_ref _local_oid remote_ref _remote_oid; do
+  [ -z "${remote_ref:-}" ] && continue
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      branch=${remote_ref#refs/heads/}
+      printf 'ERROR: Direct push to protected branch "%s" is blocked.\n' "$branch" >&2
+      printf 'Push a dedicated branch and merge via Pull Request instead.\n' >&2
+      exit 1
+      ;;
+  esac
+done
+
+exit 0
