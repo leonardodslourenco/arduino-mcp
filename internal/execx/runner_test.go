@@ -1,0 +1,234 @@
+package execx_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/execx"
+)
+
+// TestHelperProcess is invoked as a subprocess by OSRunner tests via os.Args[0].
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_EXECX_HELPER") != "1" {
+		return
+	}
+	args := os.Args
+	idx := -1
+	for i, a := range args {
+		if a == "--" {
+			idx = i + 1
+			break
+		}
+	}
+	if idx < 0 || idx >= len(args) {
+		os.Exit(2)
+	}
+	mode := args[idx]
+	switch mode {
+	case "echo":
+		fmt.Fprint(os.Stdout, "hello-stdout")
+		fmt.Fprint(os.Stderr, "hello-stderr")
+		os.Exit(0)
+	case "exit":
+		code, _ := strconv.Atoi(args[idx+1])
+		fmt.Fprint(os.Stdout, "failing-json")
+		fmt.Fprint(os.Stderr, "failing-stderr")
+		os.Exit(code)
+	case "flood":
+		chunk := strings.Repeat("A", 1024)
+		for i := 0; i < 16; i++ {
+			fmt.Fprint(os.Stdout, chunk)
+			fmt.Fprint(os.Stderr, chunk)
+		}
+		os.Exit(0)
+	case "sleep":
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	case "spawn-grandchild":
+		// Spawn a sleeping grandchild inheriting stdout/stderr pipes and print its PID
+		// so the test can confirm OS process-tree cleanup terminates grandchildren on timeout.
+		grand := exec.Command(os.Args[0], "-test.run=TestHelperProcess", "--", "sleep")
+		grand.Env = append(os.Environ(), "GO_WANT_EXECX_HELPER=1")
+		grand.Stdout = os.Stdout
+		grand.Stderr = os.Stderr
+		if err := grand.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "spawn failed: %v", err)
+			os.Exit(3)
+		}
+		fmt.Fprintf(os.Stdout, "GRANDCHILD_PID=%d\n", grand.Process.Pid)
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	case "dump-env":
+		for _, kv := range os.Environ() {
+			fmt.Fprintln(os.Stdout, kv)
+		}
+		os.Exit(0)
+	default:
+		os.Exit(99)
+	}
+}
+
+func helperSpec(mode string, extraArgs ...string) execx.CommandSpec {
+	args := []string{"-test.run=TestHelperProcess", "--", mode}
+	args = append(args, extraArgs...)
+	return execx.CommandSpec{
+		Binary: os.Args[0],
+		Args:   args,
+		EnvOverrides: map[string]string{
+			"GO_WANT_EXECX_HELPER": "1",
+		},
+		Timeout: 10 * time.Second,
+	}
+}
+
+func TestOSRunner_EchoAndExitCode(t *testing.T) {
+	runner := execx.NewOSRunner(nil)
+
+	res, err := runner.Run(context.Background(), helperSpec("echo"))
+	if err != nil {
+		t.Fatalf("Run(echo) unexpected error: %v", err)
+	}
+	if res.ExitCode != 0 || string(res.Stdout) != "hello-stdout" || string(res.Stderr) != "hello-stderr" {
+		t.Fatalf("unexpected echo result: %+v", res)
+	}
+	if res.StdoutTruncated || res.StderrTruncated || res.TimedOut {
+		t.Fatalf("unexpected flags on echo result: %+v", res)
+	}
+
+	resFail, err := runner.Run(context.Background(), helperSpec("exit", "42"))
+	if err != nil {
+		t.Fatalf("Run(exit 42) expected nil runner error on normal non-zero exit, got %v", err)
+	}
+	if resFail.ExitCode != 42 {
+		t.Fatalf("ExitCode = %d, want 42", resFail.ExitCode)
+	}
+	if string(resFail.Stdout) != "failing-json" || string(resFail.Stderr) != "failing-stderr" {
+		t.Fatalf("unexpected non-zero output: stdout=%q stderr=%q", string(resFail.Stdout), string(resFail.Stderr))
+	}
+}
+
+func TestOSRunner_Truncation(t *testing.T) {
+	runner := execx.NewOSRunner(nil)
+	spec := helperSpec("flood")
+	spec.MaxStdoutBytes = 512
+	spec.MaxStderrBytes = 256
+
+	res, err := runner.Run(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Run(flood) unexpected error: %v", err)
+	}
+	if !res.StdoutTruncated || len(res.Stdout) != 512 {
+		t.Fatalf("stdout truncation mismatch: truncated=%v len=%d", res.StdoutTruncated, len(res.Stdout))
+	}
+	if !res.StderrTruncated || len(res.Stderr) != 256 {
+		t.Fatalf("stderr truncation mismatch: truncated=%v len=%d", res.StderrTruncated, len(res.Stderr))
+	}
+}
+
+func TestOSRunner_TimeoutAndTreeCleanup(t *testing.T) {
+	runner := execx.NewOSRunner(nil)
+	spec := helperSpec("sleep")
+	spec.Timeout = 200 * time.Millisecond
+
+	res, err := runner.Run(context.Background(), spec)
+	if !domain.IsCode(err, domain.ErrTimeout) {
+		t.Fatalf("Run(sleep) error = %v, want ErrTimeout", err)
+	}
+	if !res.TimedOut {
+		t.Fatalf("expected res.TimedOut == true")
+	}
+
+	// Verify grandchild process tree terminates cleanly on timeout and grandchild actually exits (QA-4).
+	treeSpec := helperSpec("spawn-grandchild")
+	treeSpec.Timeout = 500 * time.Millisecond
+	start := time.Now()
+	treeRes, treeErr := runner.Run(context.Background(), treeSpec)
+	elapsed := time.Since(start)
+	if !domain.IsCode(treeErr, domain.ErrTimeout) || !treeRes.TimedOut {
+		t.Fatalf("spawn-grandchild timeout mismatch: res=%+v err=%v", treeRes, treeErr)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("spawn-grandchild cleanup took too long (%v); grandchild may have leaked pipes", elapsed)
+	}
+	grandPID, ok := parseGrandchildPID(string(treeRes.Stdout))
+	if !ok {
+		t.Fatalf("expected GRANDCHILD_PID in helper stdout, got %q (stderr=%q)", string(treeRes.Stdout), string(treeRes.Stderr))
+	}
+	if err := waitProcessExited(grandPID, 3*time.Second); err != nil {
+		t.Fatalf("grandchild PID %d did not terminate after timeout cleanup: %v", grandPID, err)
+	}
+}
+
+func parseGrandchildPID(out string) (int, bool) {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "GRANDCHILD_PID=") {
+			pid, err := strconv.Atoi(strings.TrimPrefix(line, "GRANDCHILD_PID="))
+			if err == nil && pid > 0 {
+				return pid, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func TestOSRunner_EnvIsolation(t *testing.T) {
+	t.Setenv("ARDUINO_DOCTOR_LEAK_TEST_SECRET", "super-secret-value")
+
+	runner := execx.NewOSRunner(nil)
+	spec := helperSpec("dump-env")
+	spec.EnvOverrides["EXPLICIT_SAFE_VAR"] = "expected-value"
+
+	res, err := runner.Run(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Run(dump-env) failed: %v", err)
+	}
+	envOut := string(res.Stdout)
+	if strings.Contains(envOut, "ARDUINO_DOCTOR_LEAK_TEST_SECRET") || strings.Contains(envOut, "super-secret-value") {
+		t.Fatalf("unallowlisted parent env leaked into subprocess: %s", envOut)
+	}
+	if !strings.Contains(envOut, "EXPLICIT_SAFE_VAR=expected-value") {
+		t.Fatalf("expected EnvOverrides entry missing from subprocess env: %s", envOut)
+	}
+}
+
+func TestOSRunner_ValidationAndNotFound(t *testing.T) {
+	runner := execx.NewOSRunner(nil)
+
+	if _, err := runner.Run(context.Background(), execx.CommandSpec{Binary: ""}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("empty binary error = %v, want ErrValidation", err)
+	}
+	if _, err := runner.Run(context.Background(), execx.CommandSpec{Binary: " arduino-cli "}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("whitespace-padded binary error = %v, want ErrValidation", err)
+	}
+	for _, shell := range []string{"cmd", "cmd.exe", `C:\Windows\System32\cmd.exe`, "sh", "sh.exe", "/bin/sh", "bash", "bash.exe", "zsh.exe", "powershell.exe", "pwsh", "pwsh.exe"} {
+		if _, err := runner.Run(context.Background(), execx.CommandSpec{Binary: shell, Args: []string{"/c", "echo"}}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Errorf("shell binary %q error = %v, want ErrValidation", shell, err)
+		}
+	}
+	if _, err := runner.Run(context.Background(), execx.CommandSpec{
+		Binary: os.Args[0],
+		Args:   []string{"bad\x00arg"},
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("NUL arg error = %v, want ErrValidation", err)
+	}
+	if _, err := runner.Run(context.Background(), execx.CommandSpec{
+		Binary:       os.Args[0],
+		EnvOverrides: map[string]string{"BAD=KEY": "1"},
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("invalid env key error = %v, want ErrValidation", err)
+	}
+
+	if _, err := runner.Run(context.Background(), execx.CommandSpec{
+		Binary: "definitely-missing-arduino-doctor-binary-99999",
+	}); !domain.IsCode(err, domain.ErrCLINotFound) {
+		t.Fatalf("missing binary error = %v, want ErrCLINotFound", err)
+	}
+}

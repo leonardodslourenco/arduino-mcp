@@ -1,0 +1,18 @@
+{
+  "compiler_out": "",
+  "compiler_err": "C:\\workspace\\blink\\blink.ino: In function 'void setup()':\nC:\\workspace\\blink\\blink.ino:4:3: error: 'Serial1_typo' was not declared in this scope\n",
+  "error": "Error during build: exit status 1",
+  "builder_result": {
+    "build_path": "C:\\workspace\\.arduino-doctor\\build\\1234567890abcdef",
+    "diagnostics": [
+      {
+        "severity": "ERROR",
+        "message": "'Serial1_typo' was not declared in this scope",
+        "file": "C:\\workspace\\blink\\blink.ino",
+        "line": 4,
+        "column": 3
+      }
+    ]
+  },
+  "success": false
+}

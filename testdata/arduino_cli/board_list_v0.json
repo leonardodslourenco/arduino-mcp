@@ -1,0 +1,8 @@
+[
+  {
+    "port": {
+      "address": "COM5",
+      "protocol": "serial"
+    }
+  }
+]

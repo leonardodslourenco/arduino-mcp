@@ -1,0 +1,710 @@
+package arduino
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/execx"
+	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+)
+
+const (
+	defaultBinaryPath      = "arduino-cli"
+	defaultMetadataTimeout = 15 * time.Second
+	defaultCompileTimeout  = 180 * time.Second
+	defaultUploadTimeout   = 120 * time.Second
+	defaultMetadataCap     = 2 * 1024 * 1024
+	defaultBuildOutputCap  = 4 * 1024 * 1024
+)
+
+var allowedWarningsLevels = map[string]struct{}{
+	"":        {},
+	"none":    {},
+	"default": {},
+	"more":    {},
+	"all":     {},
+}
+
+var portAccessDeniedPatterns = []string{
+	"access is denied",
+	"winerror 5",
+	"permissionerror",
+	"permission denied",
+	"resource busy",
+	"device or resource busy",
+}
+
+// Client defines the narrow interface for interacting with arduino-cli v1.
+type Client interface {
+	Version(ctx context.Context) (*VersionInfo, error)
+	ConfigDump(ctx context.Context) (*ConfigDumpResult, error)
+	BoardList(ctx context.Context) ([]DetectedPort, error)
+	Compile(ctx context.Context, req CompileRequest) (*CompileResult, error)
+	Upload(ctx context.Context, req UploadRequest) (*UploadResult, error)
+}
+
+// CLIAdapter implements Client by invoking arduino-cli v1 with --json through execx.CommandRunner.
+type CLIAdapter struct {
+	runner     execx.CommandRunner
+	guard      fsguard.PathGuard
+	binaryPath string
+	clock      domain.Clock
+}
+
+// NewCLIAdapter creates a CLIAdapter backed by runner and workspace PathGuard.
+func NewCLIAdapter(runner execx.CommandRunner, guard fsguard.PathGuard, binaryPath string, clock domain.Clock) *CLIAdapter {
+	if strings.TrimSpace(binaryPath) == "" {
+		binaryPath = defaultBinaryPath
+	}
+	if clock == nil {
+		clock = domain.RealClock{}
+	}
+	return &CLIAdapter{
+		runner:     runner,
+		guard:      guard,
+		binaryPath: binaryPath,
+		clock:      clock,
+	}
+}
+
+// Version queries `arduino-cli version --json`.
+func (a *CLIAdapter) Version(ctx context.Context) (*VersionInfo, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           []string{"version", "--json"},
+		Timeout:        defaultMetadataTimeout,
+		MaxStdoutBytes: defaultMetadataCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli version"); err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, domain.NewError(
+			domain.ErrInternal,
+			fmt.Sprintf("arduino-cli version exited with status %d", res.ExitCode),
+			"Verify your arduino-cli installation.",
+		).WithDetails(commandFailureDetails(res))
+	}
+
+	var raw struct {
+		Application   string `json:"Application"`
+		VersionString string `json:"VersionString"`
+		Commit        string `json:"Commit"`
+		Status        string `json:"Status"`
+		Date          string `json:"Date"`
+	}
+	if err := json.Unmarshal(res.Stdout, &raw); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli version JSON output",
+			"Ensure arduino-cli >= 1.0 is installed and supports --json output.",
+			err,
+		)
+	}
+	if strings.TrimSpace(raw.VersionString) == "" {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"arduino-cli version JSON output did not contain VersionString",
+			"Ensure arduino-cli >= 1.0 is installed.",
+		)
+	}
+	return &VersionInfo{
+		Application:   raw.Application,
+		VersionString: raw.VersionString,
+		Commit:        raw.Commit,
+		Status:        raw.Status,
+		Date:          raw.Date,
+	}, nil
+}
+
+// ConfigDump queries `arduino-cli config dump --json` and parses v1 `config.directories`.
+func (a *CLIAdapter) ConfigDump(ctx context.Context) (*ConfigDumpResult, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           []string{"config", "dump", "--json"},
+		Timeout:        defaultMetadataTimeout,
+		MaxStdoutBytes: defaultMetadataCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli config dump"); err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, domain.NewError(
+			domain.ErrInternal,
+			fmt.Sprintf("arduino-cli config dump exited with status %d", res.ExitCode),
+			"Verify your arduino-cli configuration.",
+		).WithDetails(commandFailureDetails(res))
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(res.Stdout, &top); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli config dump JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			err,
+		)
+	}
+
+	configRaw, hasConfig := top["config"]
+	if !hasConfig {
+		if _, hasLegacyDirs := top["directories"]; hasLegacyDirs {
+			return nil, domain.NewError(
+				domain.ErrParseJSON,
+				"incompatible arduino-cli v0.x config dump JSON shape (top-level 'directories' without 'config')",
+				"Upgrade to arduino-cli >= 1.0.",
+			)
+		}
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"arduino-cli config dump JSON missing 'config' object",
+			"Upgrade to arduino-cli >= 1.0 and verify your arduino-cli configuration.",
+		)
+	}
+
+	var cfg struct {
+		Directories struct {
+			Data      string `json:"data"`
+			Downloads string `json:"downloads"`
+			User      string `json:"user"`
+		} `json:"directories"`
+	}
+	if err := json.Unmarshal(configRaw, &cfg); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse config.directories from arduino-cli config dump",
+			"Upgrade to arduino-cli >= 1.0.",
+			err,
+		)
+	}
+	return &ConfigDumpResult{
+		DataDir:      cfg.Directories.Data,
+		DownloadsDir: cfg.Directories.Downloads,
+		UserDir:      cfg.Directories.User,
+	}, nil
+}
+
+// BoardList queries `arduino-cli board list --json` and parses v1 `detected_ports`.
+func (a *CLIAdapter) BoardList(ctx context.Context) ([]DetectedPort, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           []string{"board", "list", "--json"},
+		Timeout:        defaultMetadataTimeout,
+		MaxStdoutBytes: defaultMetadataCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli board list"); err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, domain.NewError(
+			domain.ErrInternal,
+			fmt.Sprintf("arduino-cli board list exited with status %d", res.ExitCode),
+			"Verify arduino-cli can enumerate connected serial ports.",
+		).WithDetails(commandFailureDetails(res))
+	}
+
+	trimmed := bytes.TrimSpace(res.Stdout)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"incompatible arduino-cli v0.x board list JSON shape (top-level array)",
+			"Upgrade to arduino-cli >= 1.0.",
+		)
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli board list JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			err,
+		)
+	}
+	portsRaw, hasPorts := top["detected_ports"]
+	if !hasPorts {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"arduino-cli board list JSON missing 'detected_ports'",
+			"Upgrade to arduino-cli >= 1.0.",
+		)
+	}
+
+	var rawPorts []struct {
+		MatchingBoards []struct {
+			Name string `json:"name"`
+			FQBN string `json:"fqbn"`
+		} `json:"matching_boards"`
+		Port struct {
+			Address       string            `json:"address"`
+			Label         string            `json:"label"`
+			Protocol      string            `json:"protocol"`
+			ProtocolLabel string            `json:"protocol_label"`
+			HardwareID    string            `json:"hardware_id"`
+			Properties    map[string]string `json:"properties"`
+		} `json:"port"`
+	}
+	if err := json.Unmarshal(portsRaw, &rawPorts); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to decode detected_ports from arduino-cli board list",
+			"Upgrade to arduino-cli >= 1.0.",
+			err,
+		)
+	}
+
+	ports := make([]DetectedPort, 0, len(rawPorts))
+	for _, item := range rawPorts {
+		dp := DetectedPort{
+			Address:       item.Port.Address,
+			Label:         item.Port.Label,
+			Protocol:      item.Port.Protocol,
+			ProtocolLabel: item.Port.ProtocolLabel,
+			HardwareID:    item.Port.HardwareID,
+			Properties:    item.Port.Properties,
+		}
+		if len(item.MatchingBoards) > 0 {
+			dp.MatchingBoards = make([]MatchingBoard, 0, len(item.MatchingBoards))
+			for _, mb := range item.MatchingBoards {
+				dp.MatchingBoards = append(dp.MatchingBoards, MatchingBoard{
+					Name: mb.Name,
+					FQBN: mb.FQBN,
+				})
+			}
+		}
+		ports = append(ports, dp)
+	}
+	return ports, nil
+}
+
+// Compile validates all arguments against fsguard, ensures the build directory exists
+// within the workspace, runs `arduino-cli compile --json`, and parses build outputs.
+func (a *CLIAdapter) Compile(ctx context.Context, req CompileRequest) (*CompileResult, error) {
+	if err := a.ensureReady(true); err != nil {
+		return nil, err
+	}
+	if err := fsguard.ValidateFQBN(req.FQBN); err != nil {
+		return nil, err
+	}
+	if _, ok := allowedWarningsLevels[req.Warnings]; !ok {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("invalid warnings level %q", req.Warnings),
+			"Warnings level must be one of: none, default, more, all.",
+		)
+	}
+
+	sketchAbs, err := a.guard.Resolve(req.SketchDir, fsguard.ResolveOpts{
+		MustExist: true,
+		MustBeDir: true,
+		AllowRoot: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var buildAbs string
+	if req.BuildPath == "" {
+		buildAbs, err = fsguard.DefaultBuildPath(a.guard, sketchAbs)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		buildAbs, err = a.guard.Resolve(req.BuildPath, fsguard.ResolveOpts{})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(buildAbs, 0o755); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrInternal,
+			fmt.Sprintf("failed to create build directory %q", buildAbs),
+			"Verify workspace write permissions.",
+			err,
+		)
+	}
+
+	args := []string{
+		"compile",
+		"--json",
+		"--fqbn", req.FQBN,
+		"--build-path", buildAbs,
+	}
+	if req.Warnings != "" {
+		args = append(args, "--warnings", req.Warnings)
+	}
+	if req.Clean {
+		args = append(args, "--clean")
+	}
+	if req.ExportBinaries {
+		args = append(args, "--export-binaries")
+	}
+	args = append(args, sketchAbs)
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = defaultCompileTimeout
+	}
+
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           args,
+		Dir:            a.guard.Root(),
+		Timeout:        timeout,
+		MaxStdoutBytes: defaultBuildOutputCap,
+		MaxStderrBytes: defaultBuildOutputCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli compile"); err != nil {
+		return nil, err
+	}
+
+	var raw compileJSONPayload
+	unmarshalErr := json.Unmarshal(res.Stdout, &raw)
+	if unmarshalErr != nil {
+		if res.ExitCode != 0 {
+			return nil, domain.NewError(
+				domain.ErrCompileFailed,
+				fmt.Sprintf("sketch compilation failed (exit code %d)", res.ExitCode),
+				"Inspect stderr/stdout details for compiler or core installation errors.",
+			).WithDetails(map[string]any{
+				"fqbn":       req.FQBN,
+				"build_path": buildAbs,
+				"exit_code":  res.ExitCode,
+				"stdout":     string(res.Stdout),
+				"stderr":     string(res.Stderr),
+			})
+		}
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli compile JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			unmarshalErr,
+		)
+	}
+
+	if res.ExitCode != 0 || !raw.Success || raw.Error != "" {
+		return nil, domain.NewError(
+			domain.ErrCompileFailed,
+			firstNonEmpty(raw.Error, fmt.Sprintf("sketch compilation failed (exit code %d)", res.ExitCode)),
+			"Inspect compiler_err diagnostics and fix the sketch or board configuration errors.",
+		).WithDetails(map[string]any{
+			"fqbn":         req.FQBN,
+			"sketch_dir":   sketchAbs,
+			"build_path":   buildAbs,
+			"exit_code":    res.ExitCode,
+			"error":        raw.Error,
+			"compiler_out": raw.CompilerOut,
+			"compiler_err": raw.CompilerErr,
+			"stderr":       string(res.Stderr),
+		})
+	}
+
+	props := map[string]string(raw.BuilderResult.BuildProperties)
+	sections := make([]SectionSize, 0, len(raw.BuilderResult.ExecutableSectionsSize))
+	for _, s := range raw.BuilderResult.ExecutableSectionsSize {
+		sections = append(sections, SectionSize{
+			Name:    s.Name,
+			Size:    s.Size,
+			MaxSize: s.MaxSize,
+		})
+	}
+
+	return &CompileResult{
+		Success:         true,
+		FQBN:            req.FQBN,
+		SketchDir:       sketchAbs,
+		BuildPath:       buildAbs,
+		CompilerOut:     raw.CompilerOut,
+		CompilerErr:     raw.CompilerErr,
+		Sections:        sections,
+		BuildProperties: props,
+		CompilerPath:    strings.TrimSpace(props["compiler.path"]),
+		Duration:        res.Duration,
+	}, nil
+}
+
+// Upload validates FQBN, port, and workspace-confined paths, runs `arduino-cli upload --json`,
+// and classifies serial port access/lock errors into ErrPortAccessDenied.
+func (a *CLIAdapter) Upload(ctx context.Context, req UploadRequest) (*UploadResult, error) {
+	if err := a.ensureReady(true); err != nil {
+		return nil, err
+	}
+	if err := fsguard.ValidateFQBN(req.FQBN); err != nil {
+		return nil, err
+	}
+	if err := fsguard.ValidatePort(req.Port); err != nil {
+		return nil, err
+	}
+	if req.InputDir == "" && req.SketchDir == "" {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			"upload requires either sketch_dir or input_dir",
+			"Provide sketch_dir or a compiled input_dir inside the workspace.",
+		)
+	}
+
+	var inputAbs, sketchAbs string
+	var err error
+	if req.InputDir != "" {
+		inputAbs, err = a.guard.Resolve(req.InputDir, fsguard.ResolveOpts{
+			MustExist: true,
+			MustBeDir: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if req.SketchDir != "" {
+		sketchAbs, err = a.guard.Resolve(req.SketchDir, fsguard.ResolveOpts{
+			MustExist: true,
+			MustBeDir: true,
+			AllowRoot: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	args := []string{
+		"upload",
+		"--json",
+		"--fqbn", req.FQBN,
+		"--port", req.Port,
+	}
+	if inputAbs != "" {
+		args = append(args, "--input-dir", inputAbs)
+	}
+	if req.Verify {
+		args = append(args, "--verify")
+	}
+	if sketchAbs != "" {
+		args = append(args, sketchAbs)
+	}
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = defaultUploadTimeout
+	}
+
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           args,
+		Dir:            a.guard.Root(),
+		Timeout:        timeout,
+		MaxStdoutBytes: defaultBuildOutputCap,
+		MaxStderrBytes: defaultBuildOutputCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli upload"); err != nil {
+		return nil, err
+	}
+
+	var raw uploadJSONPayload
+	trimmed := bytes.TrimSpace(res.Stdout)
+	if len(trimmed) > 0 {
+		if unmarshalErr := json.Unmarshal(trimmed, &raw); unmarshalErr != nil {
+			if res.ExitCode == 0 {
+				return nil, domain.WrapError(
+					domain.ErrParseJSON,
+					"failed to parse arduino-cli upload JSON output",
+					"Ensure arduino-cli >= 1.0 is installed.",
+					unmarshalErr,
+				)
+			}
+		}
+	}
+
+	combinedStdout := firstNonEmpty(raw.Stdout, string(res.Stdout))
+	combinedStderr := firstNonEmpty(raw.Stderr, string(res.Stderr))
+
+	if res.ExitCode != 0 || raw.Error != "" {
+		details := map[string]any{
+			"fqbn":      req.FQBN,
+			"port":      req.Port,
+			"exit_code": res.ExitCode,
+			"error":     raw.Error,
+			"stdout":    combinedStdout,
+			"stderr":    combinedStderr,
+		}
+		if isPortAccessDenied(raw.Error, combinedStderr, combinedStdout, string(res.Stderr)) {
+			return nil, domain.NewError(
+				domain.ErrPortAccessDenied,
+				fmt.Sprintf("access denied or port busy while uploading to %s", req.Port),
+				"Close any other serial monitor or IDE (e.g., Arduino IDE Serial Monitor, PuTTY, PlatformIO) holding the port, verify USB cable/driver permissions, and retry. arduino-doctor-mcp will not automatically terminate external OS processes.",
+			).WithDetails(details)
+		}
+		return nil, domain.NewError(
+			domain.ErrUploadFailed,
+			firstNonEmpty(raw.Error, fmt.Sprintf("firmware upload to %s failed (exit code %d)", req.Port, res.ExitCode)),
+			"Verify the board is connected, in bootloader mode if required, and that the selected FQBN and port are correct.",
+		).WithDetails(details)
+	}
+
+	return &UploadResult{
+		Success:           true,
+		FQBN:              req.FQBN,
+		Port:              req.Port,
+		UpdatedUploadPort: raw.UpdatedUploadPort.Address,
+		Stdout:            raw.Stdout,
+		Stderr:            raw.Stderr,
+		Duration:          res.Duration,
+	}, nil
+}
+
+func (a *CLIAdapter) ensureReady(requireGuard bool) error {
+	if a.runner == nil {
+		return domain.NewError(domain.ErrInternal, "command runner is not configured", "")
+	}
+	if requireGuard && a.guard == nil {
+		return domain.NewError(domain.ErrInternal, "workspace path guard is not configured", "")
+	}
+	return nil
+}
+
+func checkTruncation(res execx.CommandResult, op string) error {
+	if res.StdoutTruncated {
+		return domain.NewError(
+			domain.ErrOutputTruncated,
+			fmt.Sprintf("%s JSON stdout exceeded capture buffer limit and was truncated", op),
+			"Reduce verbose compiler warnings or inspect build configuration to keep JSON output within safe memory bounds.",
+		)
+	}
+	return nil
+}
+
+func isPortAccessDenied(parts ...string) bool {
+	joined := strings.ToLower(strings.Join(parts, "\n"))
+	for _, pat := range portAccessDeniedPatterns {
+		if strings.Contains(joined, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func commandFailureDetails(res execx.CommandResult) map[string]any {
+	return map[string]any{
+		"exit_code":        res.ExitCode,
+		"stdout":           string(res.Stdout),
+		"stderr":           string(res.Stderr),
+		"stdout_truncated": res.StdoutTruncated,
+		"stderr_truncated": res.StderrTruncated,
+	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+type compileJSONPayload struct {
+	Success       bool   `json:"success"`
+	Error         string `json:"error"`
+	CompilerOut   string `json:"compiler_out"`
+	CompilerErr   string `json:"compiler_err"`
+	BuilderResult struct {
+		BuildPath              string `json:"build_path"`
+		ExecutableSectionsSize []struct {
+			Name    string `json:"name"`
+			Size    int64  `json:"size"`
+			MaxSize int64  `json:"max_size"`
+		} `json:"executable_sections_size"`
+		BuildProperties buildPropertiesMap `json:"build_properties"`
+	} `json:"builder_result"`
+}
+
+type buildPropertiesMap map[string]string
+
+func (m *buildPropertiesMap) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*m = nil
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []string
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		out := make(map[string]string, len(list))
+		for _, item := range list {
+			if idx := strings.IndexByte(item, '='); idx > 0 {
+				out[item[:idx]] = item[idx+1:]
+			}
+		}
+		*m = out
+		return nil
+	}
+	var obj map[string]string
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return err
+	}
+	*m = obj
+	return nil
+}
+
+type uploadJSONPayload struct {
+	UpdatedUploadPort updatedUploadPortField `json:"updated_upload_port"`
+	Stdout            string                 `json:"stdout"`
+	Stderr            string                 `json:"stderr"`
+	Error             string                 `json:"error"`
+}
+
+type updatedUploadPortField struct {
+	Address string
+}
+
+func (u *updatedUploadPortField) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		u.Address = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		return json.Unmarshal(trimmed, &u.Address)
+	}
+	var obj struct {
+		Address string `json:"address"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return err
+	}
+	u.Address = obj.Address
+	return nil
+}

@@ -1,0 +1,10 @@
+{
+  "updated_upload_port": {
+    "address": "COM8",
+    "label": "COM8",
+    "protocol": "serial",
+    "protocol_label": "Serial Port (USB)"
+  },
+  "stdout": "esptool.py v4.6\nConnecting...\nWriting at 0x00010000... (100 %)\nHard resetting via RTS pin...\n",
+  "stderr": ""
+}

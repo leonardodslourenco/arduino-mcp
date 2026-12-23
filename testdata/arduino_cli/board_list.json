@@ -1,0 +1,32 @@
+{
+  "detected_ports": [
+    {
+      "matching_boards": [
+        {
+          "name": "ESP32S3 Dev Module",
+          "fqbn": "esp32:esp32:esp32s3"
+        }
+      ],
+      "port": {
+        "address": "COM5",
+        "label": "COM5",
+        "protocol": "serial",
+        "protocol_label": "Serial Port (USB)",
+        "properties": {
+          "pid": "0x1001",
+          "serialNumber": "AABBCCDD",
+          "vid": "0x303A"
+        },
+        "hardware_id": "AABBCCDD"
+      }
+    },
+    {
+      "port": {
+        "address": "COM3",
+        "label": "COM3",
+        "protocol": "serial",
+        "protocol_label": "Serial Port"
+      }
+    }
+  ]
+}
