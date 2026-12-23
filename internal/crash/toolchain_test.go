@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 func createFakeToolchainBin(t *testing.T, path string, mode os.FileMode) string {

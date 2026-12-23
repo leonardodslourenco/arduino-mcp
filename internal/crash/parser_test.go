@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 func loadCrashFixture(t *testing.T, name string) string {

@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 var (

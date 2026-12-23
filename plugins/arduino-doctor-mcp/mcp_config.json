@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "arduino-doctor-mcp": {
-      "command": "arduino-doctor-mcp",
-      "args": []
-    }
-  }
-}

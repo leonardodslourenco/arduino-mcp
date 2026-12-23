@@ -28,7 +28,7 @@ const (
 	ErrInternal          ErrorCode = "INTERNAL_ERROR"
 )
 
-// DoctorError is the structured error type used across arduino-doctor-mcp.
+// DoctorError is the structured error type used across arduino-mcp.
 type DoctorError struct {
 	Code    ErrorCode      `json:"code"`
 	Message string         `json:"message"`

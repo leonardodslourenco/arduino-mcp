@@ -9,13 +9,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/arduino"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/artifacts"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/crash"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/memreport"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/serialmon"
+	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
+	"github.com/leonardodslourenco/arduino-mcp/internal/artifacts"
+	"github.com/leonardodslourenco/arduino-mcp/internal/crash"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/memreport"
+	"github.com/leonardodslourenco/arduino-mcp/internal/serialmon"
 )
 
 const (
@@ -753,7 +753,7 @@ func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*
 // MemoryReportInput configures memory_report.
 type MemoryReportInput struct {
 	SketchPath     string `json:"sketch_path,omitempty" jsonschema:"Workspace-confined sketch directory (required when compile=true or build_path is omitted)"`
-	BuildPath      string `json:"build_path,omitempty" jsonschema:"Optional build directory containing .arduino-doctor-memory.json"`
+	BuildPath      string `json:"build_path,omitempty" jsonschema:"Optional build directory containing .arduino-mcp-memory.json"`
 	FQBN           string `json:"fqbn,omitempty" jsonschema:"Target board FQBN (required when compile=true)"`
 	Compile        bool   `json:"compile,omitempty" jsonschema:"Recompile the sketch before reporting memory usage"`
 	Clean          bool   `json:"clean,omitempty" jsonschema:"Force clean rebuild when compile=true"`
@@ -807,7 +807,7 @@ func (s *DoctorService) MemoryReport(ctx context.Context, in MemoryReportInput) 
 			return nil, domain.NewError(
 				domain.ErrValidation,
 				"memory_report requires either build_path or sketch_path",
-				"Provide build_path or sketch_path to locate .arduino-doctor-memory.json.",
+				"Provide build_path or sketch_path to locate .arduino-mcp-memory.json.",
 			)
 		}
 		sketchAbs, err := s.workspace.Resolve(in.SketchPath, fsguard.ResolveOpts{

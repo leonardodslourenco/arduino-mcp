@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/execx"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/execx"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 const (
@@ -562,7 +562,7 @@ func (a *CLIAdapter) Upload(ctx context.Context, req UploadRequest) (*UploadResu
 			return nil, domain.NewError(
 				domain.ErrPortAccessDenied,
 				fmt.Sprintf("access denied or port busy while uploading to %s", req.Port),
-				"Close any other serial monitor or IDE (e.g., Arduino IDE Serial Monitor, PuTTY, PlatformIO) holding the port, verify USB cable/driver permissions, and retry. arduino-doctor-mcp will not automatically terminate external OS processes.",
+				"Close any other serial monitor or IDE (e.g., Arduino IDE Serial Monitor, PuTTY, PlatformIO) holding the port, verify USB cable/driver permissions, and retry. arduino-mcp will not automatically terminate external OS processes.",
 			).WithDetails(details)
 		}
 		return nil, domain.NewError(

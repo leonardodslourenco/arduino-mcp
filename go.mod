@@ -1,4 +1,4 @@
-module github.com/leonardodslourenco/arduino-doctor-mcp
+module github.com/leonardodslourenco/arduino-mcp
 
 go 1.25.0
 

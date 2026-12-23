@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 func TestWorkspaceGuard_BasicResolveAndRel(t *testing.T) {
@@ -50,7 +50,7 @@ func TestWorkspaceGuard_BasicResolveAndRel(t *testing.T) {
 	}
 
 	// Non-existent nested path allowed when MustExist is false.
-	newOut, err := guard.Resolve(".arduino-doctor/build/abc123/blink.ino.elf", fsguard.ResolveOpts{})
+	newOut, err := guard.Resolve(".arduino-mcp/build/abc123/blink.ino.elf", fsguard.ResolveOpts{})
 	if err != nil {
 		t.Fatalf("Resolve non-existent nested path failed: %v", err)
 	}
@@ -264,7 +264,7 @@ func TestDefaultBuildPathAndExtraBuildRoots(t *testing.T) {
 
 	sum := sha256.Sum256([]byte("projects/sensor"))
 	wantHash := hex.EncodeToString(sum[:])[:16]
-	wantSuffix := filepath.Join(".arduino-doctor", "build", wantHash)
+	wantSuffix := filepath.Join(".arduino-mcp", "build", wantHash)
 	if !strings.HasSuffix(buildPath, wantSuffix) {
 		t.Fatalf("DefaultBuildPath = %q, want suffix %q", buildPath, wantSuffix)
 	}

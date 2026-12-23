@@ -13,8 +13,8 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/artifacts"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/artifacts"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 func createTestJunction(linkPath, targetPath string) error {

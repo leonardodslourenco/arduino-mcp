@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/execx"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/execx"
 )
 
 // TestHelperProcess is invoked as a subprocess by OSRunner tests via os.Args[0].
@@ -180,7 +180,7 @@ func parseGrandchildPID(out string) (int, bool) {
 }
 
 func TestOSRunner_EnvIsolation(t *testing.T) {
-	t.Setenv("ARDUINO_DOCTOR_LEAK_TEST_SECRET", "super-secret-value")
+	t.Setenv("ARDUINO_MCP_LEAK_TEST_SECRET", "super-secret-value")
 
 	runner := execx.NewOSRunner(nil)
 	spec := helperSpec("dump-env")
@@ -191,7 +191,7 @@ func TestOSRunner_EnvIsolation(t *testing.T) {
 		t.Fatalf("Run(dump-env) failed: %v", err)
 	}
 	envOut := string(res.Stdout)
-	if strings.Contains(envOut, "ARDUINO_DOCTOR_LEAK_TEST_SECRET") || strings.Contains(envOut, "super-secret-value") {
+	if strings.Contains(envOut, "ARDUINO_MCP_LEAK_TEST_SECRET") || strings.Contains(envOut, "super-secret-value") {
 		t.Fatalf("unallowlisted parent env leaked into subprocess: %s", envOut)
 	}
 	if !strings.Contains(envOut, "EXPLICIT_SAFE_VAR=expected-value") {
@@ -227,7 +227,7 @@ func TestOSRunner_ValidationAndNotFound(t *testing.T) {
 	}
 
 	if _, err := runner.Run(context.Background(), execx.CommandSpec{
-		Binary: "definitely-missing-arduino-doctor-binary-99999",
+		Binary: "definitely-missing-arduino-mcp-binary-99999",
 	}); !domain.IsCode(err, domain.ErrCLINotFound) {
 		t.Fatalf("missing binary error = %v, want ErrCLINotFound", err)
 	}

@@ -2,7 +2,7 @@
   "compiler_out": "Sketch uses 274821 bytes (20%) of program storage space. Maximum is 1310720 bytes.\nGlobal variables use 21168 bytes (6%) of dynamic memory, leaving 306512 bytes for local variables. Maximum is 327680 bytes.\n",
   "compiler_err": "",
   "builder_result": {
-    "build_path": "C:\\workspace\\.arduino-doctor\\build\\1234567890abcdef",
+    "build_path": "C:\\workspace\\.arduino-mcp\\build\\1234567890abcdef",
     "used_libraries": [],
     "executable_sections_size": [
       {

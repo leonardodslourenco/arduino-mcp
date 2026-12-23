@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
 func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
@@ -38,12 +38,12 @@ func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
 
 	// Custom valid overrides.
 	env := map[string]string{
-		"ARDUINO_DOCTOR_WORKSPACE":         ws,
-		"ARDUINO_DOCTOR_EXTRA_BUILD_ROOTS": extra,
-		"ARDUINO_DOCTOR_CLI_PATH":          "/custom/arduino-cli",
-		"ARDUINO_DOCTOR_LOG_LEVEL":         "DEBUG",
-		"ARDUINO_DOCTOR_MEM_WARN_PCT":      "75.5",
-		"ARDUINO_DOCTOR_MEM_CRITICAL_PCT":  "92.5",
+		"ARDUINO_MCP_WORKSPACE":         ws,
+		"ARDUINO_MCP_EXTRA_BUILD_ROOTS": extra,
+		"ARDUINO_MCP_CLI_PATH":          "/custom/arduino-cli",
+		"ARDUINO_MCP_LOG_LEVEL":         "DEBUG",
+		"ARDUINO_MCP_MEM_WARN_PCT":      "75.5",
+		"ARDUINO_MCP_MEM_CRITICAL_PCT":  "92.5",
 	}
 	cfg2, err := loadConfig(
 		func(k string) string { return env[k] },
@@ -69,15 +69,15 @@ func TestLoadConfig_ValidationErrors(t *testing.T) {
 		name string
 		env  map[string]string
 	}{
-		{"invalid log level", map[string]string{"ARDUINO_DOCTOR_LOG_LEVEL": "trace"}},
-		{"non-numeric warn", map[string]string{"ARDUINO_DOCTOR_MEM_WARN_PCT": "abc"}},
-		{"non-numeric critical", map[string]string{"ARDUINO_DOCTOR_MEM_CRITICAL_PCT": "xyz"}},
-		{"warn zero", map[string]string{"ARDUINO_DOCTOR_MEM_WARN_PCT": "0"}},
-		{"warn negative", map[string]string{"ARDUINO_DOCTOR_MEM_WARN_PCT": "-10"}},
-		{"critical over 100", map[string]string{"ARDUINO_DOCTOR_MEM_CRITICAL_PCT": "101"}},
-		{"warn greater than critical", map[string]string{"ARDUINO_DOCTOR_MEM_WARN_PCT": "95", "ARDUINO_DOCTOR_MEM_CRITICAL_PCT": "90"}},
-		{"nonexistent extra root", map[string]string{"ARDUINO_DOCTOR_EXTRA_BUILD_ROOTS": ws + string(os.PathSeparator) + "does-not-exist-xyz"}},
-		{"nan warn", map[string]string{"ARDUINO_DOCTOR_MEM_WARN_PCT": "NaN"}},
+		{"invalid log level", map[string]string{"ARDUINO_MCP_LOG_LEVEL": "trace"}},
+		{"non-numeric warn", map[string]string{"ARDUINO_MCP_MEM_WARN_PCT": "abc"}},
+		{"non-numeric critical", map[string]string{"ARDUINO_MCP_MEM_CRITICAL_PCT": "xyz"}},
+		{"warn zero", map[string]string{"ARDUINO_MCP_MEM_WARN_PCT": "0"}},
+		{"warn negative", map[string]string{"ARDUINO_MCP_MEM_WARN_PCT": "-10"}},
+		{"critical over 100", map[string]string{"ARDUINO_MCP_MEM_CRITICAL_PCT": "101"}},
+		{"warn greater than critical", map[string]string{"ARDUINO_MCP_MEM_WARN_PCT": "95", "ARDUINO_MCP_MEM_CRITICAL_PCT": "90"}},
+		{"nonexistent extra root", map[string]string{"ARDUINO_MCP_EXTRA_BUILD_ROOTS": ws + string(os.PathSeparator) + "does-not-exist-xyz"}},
+		{"nan warn", map[string]string{"ARDUINO_MCP_MEM_WARN_PCT": "NaN"}},
 	}
 
 	for _, tc := range cases {

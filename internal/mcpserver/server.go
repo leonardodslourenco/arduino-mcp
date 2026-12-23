@@ -9,14 +9,14 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/serialmon"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/service"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/serialmon"
+	"github.com/leonardodslourenco/arduino-mcp/internal/service"
 )
 
 const (
-	serverName      = "arduino-doctor-mcp"
-	serverTitle     = "Arduino Doctor MCP"
+	serverName      = "arduino-mcp"
+	serverTitle     = "Arduino MCP"
 	defaultVersion  = "0.1.0"
 	shutdownTimeout = 5 * time.Second
 )
@@ -42,7 +42,7 @@ type Options struct {
 	OnShutdown func(ctx context.Context) error
 }
 
-// Server wraps the official MCP Go SDK server and registers all arduino-doctor-mcp tools.
+// Server wraps the official MCP Go SDK server and registers all arduino-mcp tools.
 type Server struct {
 	mcp        *mcp.Server
 	logger     *slog.Logger

@@ -18,10 +18,10 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/domain"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/memreport"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/serialmon"
-	"github.com/leonardodslourenco/arduino-doctor-mcp/internal/service"
+	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/memreport"
+	"github.com/leonardodslourenco/arduino-mcp/internal/serialmon"
+	"github.com/leonardodslourenco/arduino-mcp/internal/service"
 )
 
 type fakeService struct {
