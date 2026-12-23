@@ -9,6 +9,22 @@ A lightweight, pure-Go **MCP stdio server**, embedded diagnostics engine, and **
 3. **Exclusive Serial Port Ownership FSM & Diagnostics:** Enforces `closed -> monitoring -> releasing -> uploading -> monitoring` per normalized port key, bounded memory ring buffer (`1 MiB` / `4,096` entries / `4 KiB` line cap), heuristics for boot loops, wrong baud rate, serial silence, and crash markers, plus non-destructive Windows `WinError 5` / `Access is denied` diagnostics.
 4. **MCP Stdio Server, Flash/RAM Report & Antigravity Plugin:** Official `github.com/modelcontextprotocol/go-sdk` (`v1.x`) over stdio with boot-time `stdout` isolation, build-to-build Flash/RAM delta tracking (`.arduino-doctor-memory.json`), and a self-contained plugin bundle in `plugins/arduino-doctor-mcp/`.
 
+## Architecture
+
+`arduino-doctor-mcp` follows a strict 4-layer acyclic dependency DAG (`CGO_ENABLED=0` across Windows, Linux, and macOS):
+
+```text
+Layer 4: cmd/arduino-doctor-mcp -> internal/mcpserver
+Layer 3: internal/service
+Layer 2: internal/arduino, internal/artifacts, internal/crash, internal/serialmon, internal/memreport
+Layer 1: internal/domain, internal/fsguard, internal/execx
+```
+
+- **Layer 1 (`domain`, `fsguard`, `execx`):** Shared error taxonomy, clock interface, strict FQBN/port/hex validators, workspace and read-only root confinement, and bounded subprocess runner with OS child-tree cleanup.
+- **Layer 2 (`arduino`, `artifacts`, `crash`, `serialmon`, `memreport`):** Independent domain subsystems for `arduino-cli` v1 JSON adaptation, ELF freshness manifests, ESP32/ESP8266 crash parsing and `addr2line` decoding, exclusive serial port ownership FSM with bounded ring buffer and heuristics, and Flash/RAM usage reporting.
+- **Layer 3 (`service`):** Single application facade composing all subsystems for the 10 MCP tools with upfront input and confinement validation.
+- **Layer 4 (`mcpserver`, `cmd/arduino-doctor-mcp`):** Official `github.com/modelcontextprotocol/go-sdk` (`v1.x`) stdio transport with boot-time `stdout` isolation and graceful `CloseAll` shutdown.
+
 ## MCP Tools (10)
 
 | Tool | Purpose |
@@ -53,6 +69,8 @@ go test -count=1 ./...
 ```
 
 ## Configuration (Environment Variables)
+
+See [`.env.example`](.env.example) for a template listing all supported environment variables and defaults:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
