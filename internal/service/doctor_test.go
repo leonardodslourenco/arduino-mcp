@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -302,9 +303,13 @@ func TestBoardList_EnrichesActiveSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	detectedAddr := p1
+	if runtime.GOOS == "windows" {
+		detectedAddr = strings.ToLower(p1)
+	}
 	h.cli.boardListFn = func(context.Context) ([]arduino.DetectedPort, error) {
 		return []arduino.DetectedPort{
-			{Address: strings.ToLower(p1), Label: p1, Protocol: "serial"},
+			{Address: detectedAddr, Label: p1, Protocol: "serial"},
 		}, nil
 	}
 

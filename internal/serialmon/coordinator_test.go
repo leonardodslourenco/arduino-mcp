@@ -25,7 +25,7 @@ func testPortVariant(n int) string {
 	if runtime.GOOS == "windows" {
 		return fmt.Sprintf(`\\.\com%d`, n)
 	}
-	return fmt.Sprintf("/dev//ttyUSB%d", n)
+	return fmt.Sprintf("/dev/ttyUSB%d", n)
 }
 
 func TestCoordinator_MonitorLifecycleAndBusyState(t *testing.T) {

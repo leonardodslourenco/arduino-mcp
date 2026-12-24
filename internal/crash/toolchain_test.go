@@ -11,7 +11,18 @@ import (
 	"time"
 
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
+
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	g, err := fsguard.NewReadOnlyRootGuard(dir)
+	if err != nil {
+		t.Fatalf("NewReadOnlyRootGuard(%q): %v", dir, err)
+	}
+	return g.Root()
+}
 
 func createFakeToolchainBin(t *testing.T, path string, mode os.FileMode) string {
 	t.Helper()
@@ -88,7 +99,7 @@ func TestCompareToolchainVersions_OrderingAndTransitivity(t *testing.T) {
 }
 
 func TestPackageToolchainResolver_PrecedenceAndVersions(t *testing.T) {
-	dataDir := t.TempDir()
+	dataDir := canonicalTempDir(t)
 	pkgRoot := filepath.Join(dataDir, "packages")
 	ext := exeSuffix()
 
@@ -166,7 +177,7 @@ func TestPackageToolchainResolver_PrecedenceAndVersions(t *testing.T) {
 }
 
 func TestPackageToolchainResolver_Core2FallbacksAndChipSpecific(t *testing.T) {
-	dataDir := t.TempDir()
+	dataDir := canonicalTempDir(t)
 	pkgRoot := filepath.Join(dataDir, "packages")
 	ext := exeSuffix()
 
@@ -197,7 +208,7 @@ func TestPackageToolchainResolver_Core2FallbacksAndChipSpecific(t *testing.T) {
 
 	// Non-executable file ignored on Unix.
 	if runtime.GOOS != "windows" {
-		unixDataDir := t.TempDir()
+		unixDataDir := canonicalTempDir(t)
 		nonExec := createFakeToolchainBin(t, filepath.Join(unixDataDir, "packages", "esp32", "tools", "esp-rv32", "9999", "bin", "riscv32-esp-elf-addr2line"), 0o644)
 		_ = nonExec
 		unixRes := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
@@ -212,7 +223,7 @@ func TestPackageToolchainResolver_Core2FallbacksAndChipSpecific(t *testing.T) {
 
 func TestPackageToolchainResolver_ErrorsAndCancellation(t *testing.T) {
 	// Missing packages dir -> ErrToolchainNotFound (NOT ErrValidation), with actionable hint & details.
-	emptyDataDir := t.TempDir()
+	emptyDataDir := canonicalTempDir(t)
 	resolver := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
 		return emptyDataDir, nil
 	}))
