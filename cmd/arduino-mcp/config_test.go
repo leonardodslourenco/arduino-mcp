@@ -101,3 +101,9 @@ func TestLoadConfig_ValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestAppVersion_NonEmpty(t *testing.T) {
+	if strings.TrimSpace(appVersion) == "" {
+		t.Fatalf("appVersion must not be empty")
+	}
+}

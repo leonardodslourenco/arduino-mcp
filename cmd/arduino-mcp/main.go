@@ -27,7 +27,8 @@ import (
 	"github.com/leonardodslourenco/arduino-mcp/internal/service"
 )
 
-const appVersion = "0.1.0"
+// appVersion can be overridden at build time via -ldflags "-X main.appVersion=...".
+var appVersion = "0.1.0"
 
 type config struct {
 	Workspace       string
