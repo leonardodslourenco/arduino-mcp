@@ -3,6 +3,7 @@ package main
 import (
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -99,5 +100,155 @@ func TestLoadConfig_ValidationErrors(t *testing.T) {
 				t.Fatalf("empty error message")
 			}
 		})
+	}
+}
+
+func TestResolveVersion(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured string
+		readInfo   func() (*debug.BuildInfo, bool)
+		want       string
+	}{
+		{
+			name:       "explicit ldflags version",
+			configured: "0.1.1",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{Main: debug.Module{Version: "v9.9.9"}}, true
+			},
+			want: "0.1.1",
+		},
+		{
+			name:       "explicit ldflags version with v prefix",
+			configured: "v0.1.1",
+			readInfo:   nil,
+			want:       "0.1.1",
+		},
+		{
+			name:       "go install module version fallback",
+			configured: "dev",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{Main: debug.Module{Version: "v0.1.1"}}, true
+			},
+			want: "0.1.1",
+		},
+		{
+			name:       "clean prerelease tag",
+			configured: "dev",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{Main: debug.Module{Version: "v0.2.0-rc.1"}}, true
+			},
+			want: "0.2.0-rc.1",
+		},
+		{
+			name:       "go 1.24+ dirty pseudo-version",
+			configured: "dev",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{
+					Main: debug.Module{Version: "v0.1.1-0.20261224010309-7b77cdc11171+dirty"},
+					Settings: []debug.BuildSetting{
+						{Key: "vcs.revision", Value: "7b77cdc11171deadbeef"},
+						{Key: "vcs.modified", Value: "true"},
+					},
+				}, true
+			},
+			want: "dev+7b77cdc-dirty",
+		},
+		{
+			name:       "go 1.24+ clean pseudo-version",
+			configured: "dev",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{
+					Main: debug.Module{Version: "v0.1.1-0.20261224010309-7b77cdc11171"},
+					Settings: []debug.BuildSetting{
+						{Key: "vcs.revision", Value: "7b77cdc11171deadbeef"},
+						{Key: "vcs.modified", Value: "false"},
+					},
+				}, true
+			},
+			want: "dev+7b77cdc",
+		},
+		{
+			name:       "dirty tagged checkout",
+			configured: "dev",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{
+					Main: debug.Module{Version: "v0.1.0+dirty"},
+					Settings: []debug.BuildSetting{
+						{Key: "vcs.revision", Value: "7b77cdc11171deadbeef"},
+						{Key: "vcs.modified", Value: "true"},
+					},
+				}, true
+			},
+			want: "dev+7b77cdc-dirty",
+		},
+		{
+			name:       "literal v configured falls back to dev",
+			configured: "v",
+			readInfo:   nil,
+			want:       "dev",
+		},
+		{
+			name:       "devel build with clean vcs revision",
+			configured: "dev",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{
+					Main: debug.Module{Version: "(devel)"},
+					Settings: []debug.BuildSetting{
+						{Key: "vcs.revision", Value: "abcdef1234567"},
+						{Key: "vcs.modified", Value: "false"},
+					},
+				}, true
+			},
+			want: "dev+abcdef1",
+		},
+		{
+			name:       "devel build with dirty vcs revision",
+			configured: "dev",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{
+					Main: debug.Module{Version: "(devel)"},
+					Settings: []debug.BuildSetting{
+						{Key: "vcs.revision", Value: "abcdef1234567"},
+						{Key: "vcs.modified", Value: "true"},
+					},
+				}, true
+			},
+			want: "dev+abcdef1-dirty",
+		},
+		{
+			name:       "devel build without vcs metadata",
+			configured: "dev",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, true
+			},
+			want: "dev",
+		},
+		{
+			name:       "nil readBuildInfo fallback",
+			configured: "dev",
+			readInfo:   nil,
+			want:       "dev",
+		},
+		{
+			name:       "empty configured and unavailable buildInfo",
+			configured: "   ",
+			readInfo: func() (*debug.BuildInfo, bool) {
+				return nil, false
+			},
+			want: "dev",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveVersion(tc.configured, tc.readInfo); got != tc.want {
+				t.Fatalf("resolveVersion(%q) = %q, want %q", tc.configured, got, tc.want)
+			}
+		})
+	}
+
+	if got := resolveVersion(appVersion, debug.ReadBuildInfo); strings.TrimSpace(got) == "" {
+		t.Fatalf("resolveVersion(appVersion, debug.ReadBuildInfo) returned empty string")
 	}
 }

@@ -31,6 +31,12 @@ Ships as a single native binary (~13 MiB) with zero shell interpolation, workspa
 
 ### Install
 
+**Pre-built binaries (no Go toolchain required):**
+
+Download the archive for your OS/architecture (`windows`, `linux`, `darwin` — `amd64`/`arm64`) and verify against `checksums.txt` on the [GitHub Releases](https://github.com/leonardodslourenco/arduino-mcp/releases) page, then place `arduino-mcp` on `PATH`.
+
+**Via Go:**
+
 ```bash
 go install github.com/leonardodslourenco/arduino-mcp/cmd/arduino-mcp@latest
 ```
@@ -173,7 +179,7 @@ flowchart TD
 - **TOCTOU & Path Confinement:** Sidecar reads (`.arduino-mcp-manifest.json`, `.arduino-mcp-memory.json`) use Go `os.OpenRoot` with `Lstat`, `O_NOFOLLOW | O_NONBLOCK` (Unix), and `os.SameFile` verification; ELF binaries and sketch sources use `os.OpenRoot`, `O_NONBLOCK` (Unix), and `f.Stat()` regular-file/size checks. Rejects `..`, NUL/control bytes, UNC/device paths, Windows reserved DOS names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`..`9`, `LPT0`..`9`), NTFS junction escapes, and destructive `--clean` paths targeting the sketch directory or `.git`.
 - **Bounded Memory & Graceful Teardown:** Hard caps on subprocess capture (2–4 MiB for `arduino-cli`, 2 MiB stdout / 512 KiB stderr for `addr2line`), ELF inspection (64 MiB), crash log window, decoded frames (512), closed serial sessions (64), and per-port O(1) circular serial ring buffers (1 MiB / 4,096 entries default). Handler panics are recovered and logged to `stderr` without skipping serial handle cleanup.
 - **Non-Destructive Serial Diagnostics:** Never terminates external OS processes holding a serial port; returns structured `PORT_ACCESS_DENIED` diagnostics and safe manual recovery steps.
-- **Automated Security Gates in CI:** GitHub Actions runs `gitleaks` secret scanning and `govulncheck` on Linux, `gofmt` / `CGO_ENABLED=0` builds / `go vet` across Linux, macOS, and Windows, `go test -race` on Linux/macOS, and `go test -count=1` on Windows.
+- **Automated Security & Release Gates in CI:** GitHub Actions runs `gitleaks` secret scanning, `govulncheck`, `go test -race`, and `CGO_ENABLED=0` macOS (`darwin/arm64`, `darwin/amd64`) cross-build/`go vet` on Linux, plus `gofmt` / `CGO_ENABLED=0` build / `go vet` / `go test -count=1` on Windows; pushing a `vX.Y.Z` semver tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to verify and publish release archives with a SHA-256 `checksums.txt` for Windows, Linux, and macOS.
 
 ---
 

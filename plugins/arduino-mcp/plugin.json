@@ -2,7 +2,7 @@
   "name": "arduino-mcp",
   "displayName": "Arduino MCP",
   "description": "Diagnose Arduino builds, Flash/RAM usage, exclusive serial sessions, and ESP32/ESP8266 crash backtraces via arduino-cli using arduino-mcp.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "Leonardo Lourenço"
   },

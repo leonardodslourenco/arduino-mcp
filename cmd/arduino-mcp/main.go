@@ -8,6 +8,8 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,7 +29,53 @@ import (
 	"github.com/leonardodslourenco/arduino-mcp/internal/service"
 )
 
-const appVersion = "0.1.0"
+// appVersion can be overridden at build time via -ldflags "-X main.appVersion=...".
+// When left as "dev", resolveVersion falls back to runtime/debug.ReadBuildInfo
+// (so `go install ...@vX.Y.Z` reports X.Y.Z automatically).
+var appVersion = "dev"
+
+var pseudoVersionRe = regexp.MustCompile(`(?:^|-|\.)\d{14}-[0-9a-f]{12}(?:\+dirty)?$`)
+
+func resolveVersion(configured string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(configured), "v")
+	if trimmed != "" && trimmed != "dev" {
+		return trimmed
+	}
+	if readBuildInfo == nil {
+		return "dev"
+	}
+	info, ok := readBuildInfo()
+	if !ok || info == nil {
+		return "dev"
+	}
+
+	var rev string
+	var modified bool
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(setting.Value)
+		case "vcs.modified":
+			modified = strings.TrimSpace(setting.Value) == "true"
+		}
+	}
+
+	ver := strings.TrimPrefix(strings.TrimSpace(info.Main.Version), "v")
+	isDirty := modified || strings.HasSuffix(ver, "+dirty")
+	if ver != "" && ver != "(devel)" && !isDirty && !pseudoVersionRe.MatchString(ver) {
+		return ver
+	}
+	if rev != "" {
+		if len(rev) > 7 {
+			rev = rev[:7]
+		}
+		if isDirty {
+			return "dev+" + rev + "-dirty"
+		}
+		return "dev+" + rev
+	}
+	return "dev"
+}
 
 type config struct {
 	Workspace       string
@@ -118,8 +166,10 @@ func run(mcpOut *os.File) error {
 		}
 	}()
 
+	version := resolveVersion(appVersion, debug.ReadBuildInfo)
+
 	srv, err := mcpserver.New(svc, mcpserver.Options{
-		Version:    appVersion,
+		Version:    version,
 		Logger:     logger,
 		OnShutdown: svc.CloseAll,
 	})
@@ -131,7 +181,7 @@ func run(mcpOut *os.File) error {
 	defer stop()
 
 	logger.Info("starting arduino-mcp stdio server",
-		"version", appVersion,
+		"version", version,
 		"workspace", wsGuard.Root(),
 		"cli_binary", cfg.CLIBinary,
 		"extra_build_roots", len(cfg.ExtraBuildRoots),

@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Pre-release verification gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+          go vet -tags=integration ./...
+          go test -race -count=1 -timeout 5m ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Build cross-platform release archives (CGO_ENABLED=0)
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          rm -rf dist
+          mkdir -p dist
+
+          targets=(
+            "windows amd64"
+            "windows arm64"
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r goos goarch <<< "$target"
+            stage="dist/stage_${goos}_${goarch}"
+            mkdir -p "$stage"
+
+            bin_name="arduino-mcp"
+            if [ "$goos" = "windows" ]; then
+              bin_name="arduino-mcp.exe"
+            fi
+
+            GOOS="$goos" GOARCH="$goarch" go build \
+              -trimpath \
+              -ldflags="-s -w -X main.appVersion=${VERSION}" \
+              -o "${stage}/${bin_name}" \
+              ./cmd/arduino-mcp
+
+            cp LICENSE README.md "${stage}/"
+
+            archive_base="arduino-mcp_${VERSION}_${goos}_${goarch}"
+            if [ "$goos" = "windows" ]; then
+              (cd "$stage" && zip -q -r "../${archive_base}.zip" "${bin_name}" LICENSE README.md)
+            else
+              tar -C "$stage" -czf "dist/${archive_base}.tar.gz" "${bin_name}" LICENSE README.md
+            fi
+
+            rm -rf "$stage"
+          done
+
+          (cd dist && sha256sum *.zip *.tar.gz > checksums.txt)
+          ls -lh dist/
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip dist/*.tar.gz dist/checksums.txt --clobber
+          else
+            args=("$TAG" dist/*.zip dist/*.tar.gz dist/checksums.txt --title "$TAG" --generate-notes)
+            if [[ "$TAG" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          fi

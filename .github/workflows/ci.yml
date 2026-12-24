@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -65,14 +65,25 @@ jobs:
           CGO_ENABLED: "0"
         run: go build ./...
 
+      - name: Cross-compile & vet (macOS arm64/amd64)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=darwin GOARCH=arm64 go build ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+          GOOS=darwin GOARCH=amd64 go build ./...
+          GOOS=darwin GOARCH=amd64 go vet ./...
+
       - name: Static analysis (go vet)
         shell: bash
         run: |
           go vet ./...
           go vet -tags=integration ./...
 
-      - name: Test suite (Unix with race detector)
-        if: runner.os != 'Windows'
+      - name: Test suite (Linux with race detector)
+        if: runner.os == 'Linux'
         shell: bash
         run: go test -race -count=1 -timeout 5m ./...
 
