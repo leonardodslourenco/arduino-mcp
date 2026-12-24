@@ -12,7 +12,7 @@ const maxStarvingTasks = 64
 var (
 	taskWDTStartRe      = regexp.MustCompile(`(?i)Task watchdog got triggered`)
 	taskWDTDidNotReset  = regexp.MustCompile(`(?i)did not reset the watchdog in time`)
-	taskWDTTaskBulletRe = regexp.MustCompile(`-\s*([A-Za-z0-9_.-]+)(?:\s*\(CPU[^)]*\))?`)
+	taskWDTTaskBulletRe = regexp.MustCompile(`(?:^|[\s:])-\s*([A-Za-z0-9_.-]+)(?:\s*\(CPU[^)]*\))?`)
 	intWDTRe            = regexp.MustCompile(`(?i)Interrupt wdt timeout on CPU\s*(\d+)`)
 	brownoutRe          = regexp.MustCompile(`(?i)Brownout detector was triggered`)
 	heapCorruptRe       = regexp.MustCompile(`(?i)CORRUPT HEAP:\s*(.*)`)
@@ -30,14 +30,29 @@ func isESP8266HWWDTLine(trimmed string) bool {
 }
 
 func isWatchdogOrBannerStart(trimmed string) bool {
-	return taskWDTStartRe.MatchString(trimmed) ||
-		intWDTRe.MatchString(trimmed) ||
-		brownoutRe.MatchString(trimmed) ||
-		heapCorruptRe.MatchString(trimmed) ||
-		assertFailedRe.MatchString(trimmed) ||
-		assertionQuotedRe.MatchString(trimmed) ||
-		esp8266SoftWDTRe.MatchString(trimmed) ||
-		isESP8266HWWDTLine(trimmed)
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "task watchdog got triggered") {
+		return true
+	}
+	if strings.Contains(lower, "interrupt wdt timeout") && intWDTRe.MatchString(trimmed) {
+		return true
+	}
+	if strings.Contains(lower, "brownout detector was triggered") {
+		return true
+	}
+	if strings.Contains(lower, "corrupt heap:") && heapCorruptRe.MatchString(trimmed) {
+		return true
+	}
+	if strings.Contains(lower, "assert failed:") && assertFailedRe.MatchString(trimmed) {
+		return true
+	}
+	if strings.Contains(lower, "assertion ") && assertionQuotedRe.MatchString(trimmed) {
+		return true
+	}
+	if strings.Contains(lower, "wdt reset") {
+		return esp8266SoftWDTRe.MatchString(trimmed) || esp8266HWWDTRe.MatchString(trimmed)
+	}
+	return false
 }
 
 func parseWatchdogAndBanners(lines []string, p *ParsedCrash) {

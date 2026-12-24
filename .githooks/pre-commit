@@ -1,0 +1,57 @@
+#!/bin/sh
+# Pure POSIX Git pre-commit guard (no Python required).
+# Blocks direct commits to main/master, staging .env* (except .env.example),
+# and scans staged diffs with gitleaks git --pre-commit --staged when installed (strict via REQUIRE_GITLEAKS=1).
+
+set -eu
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+case "$branch" in
+  main|master)
+    printf 'ERROR: Direct commits to protected branch "%s" are blocked.\n' "$branch" >&2
+    printf 'Create a dedicated branch first (e.g. git checkout -b feat/<name>).\n' >&2
+    exit 1
+    ;;
+esac
+
+blocked=""
+staged=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)
+if [ -n "$staged" ]; then
+  while IFS= read -r path; do
+    [ -z "$path" ] && continue
+    base=${path##*/}
+    lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+    if [ "$lower" = ".env" ] || { [ "${lower#.env.}" != "$lower" ] && [ "$lower" != ".env.example" ]; }; then
+      blocked="${blocked}  - ${path}
+"
+    fi
+  done <<EOF
+$staged
+EOF
+fi
+
+if [ -n "$blocked" ]; then
+  printf 'ERROR: Committing environment secret file(s) is blocked:\n%s' "$blocked" >&2
+  printf 'Unstage them (git reset HEAD <file>) and ensure .env is in .gitignore.\n' >&2
+  exit 1
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+  if gitleaks git --help >/dev/null 2>&1; then
+    gitleaks_cmd="gitleaks git --pre-commit --staged --no-banner --redact"
+  else
+    gitleaks_cmd="gitleaks protect --staged --no-banner --redact"
+  fi
+  if ! $gitleaks_cmd; then
+    printf 'ERROR: gitleaks detected potential secret(s) in staged changes.\n' >&2
+    exit 1
+  fi
+elif [ "${REQUIRE_GITLEAKS:-0}" = "1" ]; then
+  printf 'ERROR: gitleaks is required (REQUIRE_GITLEAKS=1) but not installed.\n' >&2
+  printf 'Install gitleaks: https://github.com/gitleaks/gitleaks#installing\n' >&2
+  exit 1
+else
+  printf 'WARNING: gitleaks not installed; skipping staged secret scan (set REQUIRE_GITLEAKS=1 to enforce).\n' >&2
+fi
+
+exit 0

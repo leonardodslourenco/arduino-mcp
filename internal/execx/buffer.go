@@ -56,6 +56,16 @@ func (b *LimitedBuffer) Bytes() []byte {
 	return out
 }
 
+// TakeBytes transfers ownership of the captured bytes without copying and resets the buffer.
+func (b *LimitedBuffer) TakeBytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	out := b.buf.Bytes()
+	b.buf = bytes.Buffer{}
+	return out
+}
+
 // String returns the captured output as a string.
 func (b *LimitedBuffer) String() string {
 	b.mu.Lock()

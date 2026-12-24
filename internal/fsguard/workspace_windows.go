@@ -145,7 +145,11 @@ func splitRootAndElems(rawPath, canonicalRoot string) (bool, string, []string, e
 				"Alternate data streams and embedded colons are not permitted.",
 			)
 		}
-		return true, vol + `\`, splitWindowsSegments(rest), nil
+		elems := splitWindowsSegments(rest)
+		if err := validateWindowsSegments(rawPath, elems); err != nil {
+			return false, "", nil, err
+		}
+		return true, vol + `\`, elems, nil
 	}
 
 	if strings.ContainsRune(rawPath, ':') {
@@ -158,10 +162,74 @@ func splitRootAndElems(rawPath, canonicalRoot string) (bool, string, []string, e
 
 	if strings.HasPrefix(rawPath, `\`) || strings.HasPrefix(rawPath, `/`) {
 		rootVol := filepath.VolumeName(canonicalRoot)
-		return true, rootVol + `\`, splitWindowsSegments(rawPath), nil
+		elems := splitWindowsSegments(rawPath)
+		if err := validateWindowsSegments(rawPath, elems); err != nil {
+			return false, "", nil, err
+		}
+		return true, rootVol + `\`, elems, nil
 	}
 
-	return false, "", splitWindowsSegments(rawPath), nil
+	elems := splitWindowsSegments(rawPath)
+	if err := validateWindowsSegments(rawPath, elems); err != nil {
+		return false, "", nil, err
+	}
+	return false, "", elems, nil
+}
+
+var windowsReservedNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM0": {}, "COM1": {}, "COM2": {}, "COM3": {}, "COM4": {},
+	"COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT0": {}, "LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {},
+	"LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
+func validateWindowsSegments(rawPath string, elems []string) error {
+	for _, seg := range elems {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		last := seg[len(seg)-1]
+		if last == '.' || last == ' ' {
+			return domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("path %q contains a segment with a trailing dot or space", rawPath),
+				"Remove trailing dots and spaces from Windows path segments.",
+			)
+		}
+		base := seg
+		if dot := strings.IndexByte(seg, '.'); dot >= 0 {
+			base = seg[:dot]
+		}
+		base = strings.ToUpper(strings.TrimRight(base, " ."))
+		if _, reserved := windowsReservedNames[base]; reserved {
+			return domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("path %q contains a reserved Windows device name %q", rawPath, base),
+				"Avoid reserved DOS device names (CON, PRN, AUX, NUL, COM0-COM9, LPT0-LPT9).",
+			)
+		}
+	}
+	return nil
+}
+
+func stripCanonicalRootPrefix(canonicalRoot, rootPrefix string, elems []string) ([]string, bool) {
+	rootVol := filepath.VolumeName(canonicalRoot)
+	if !strings.EqualFold(rootVol+`\`, rootPrefix) {
+		return nil, false
+	}
+	rootElems := splitWindowsSegments(canonicalRoot[len(rootVol):])
+	i := 0
+	for _, rseg := range rootElems {
+		for i < len(elems) && (elems[i] == "" || elems[i] == ".") {
+			i++
+		}
+		if i >= len(elems) || !strings.EqualFold(elems[i], rseg) {
+			return nil, false
+		}
+		i++
+	}
+	return elems[i:], true
 }
 
 func splitWindowsSegments(s string) []string {

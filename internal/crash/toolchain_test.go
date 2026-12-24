@@ -8,9 +8,21 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
+
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	g, err := fsguard.NewReadOnlyRootGuard(dir)
+	if err != nil {
+		t.Fatalf("NewReadOnlyRootGuard(%q): %v", dir, err)
+	}
+	return g.Root()
+}
 
 func createFakeToolchainBin(t *testing.T, path string, mode os.FileMode) string {
 	t.Helper()
@@ -87,7 +99,7 @@ func TestCompareToolchainVersions_OrderingAndTransitivity(t *testing.T) {
 }
 
 func TestPackageToolchainResolver_PrecedenceAndVersions(t *testing.T) {
-	dataDir := t.TempDir()
+	dataDir := canonicalTempDir(t)
 	pkgRoot := filepath.Join(dataDir, "packages")
 	ext := exeSuffix()
 
@@ -165,7 +177,7 @@ func TestPackageToolchainResolver_PrecedenceAndVersions(t *testing.T) {
 }
 
 func TestPackageToolchainResolver_Core2FallbacksAndChipSpecific(t *testing.T) {
-	dataDir := t.TempDir()
+	dataDir := canonicalTempDir(t)
 	pkgRoot := filepath.Join(dataDir, "packages")
 	ext := exeSuffix()
 
@@ -196,7 +208,7 @@ func TestPackageToolchainResolver_Core2FallbacksAndChipSpecific(t *testing.T) {
 
 	// Non-executable file ignored on Unix.
 	if runtime.GOOS != "windows" {
-		unixDataDir := t.TempDir()
+		unixDataDir := canonicalTempDir(t)
 		nonExec := createFakeToolchainBin(t, filepath.Join(unixDataDir, "packages", "esp32", "tools", "esp-rv32", "9999", "bin", "riscv32-esp-elf-addr2line"), 0o644)
 		_ = nonExec
 		unixRes := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
@@ -211,7 +223,7 @@ func TestPackageToolchainResolver_Core2FallbacksAndChipSpecific(t *testing.T) {
 
 func TestPackageToolchainResolver_ErrorsAndCancellation(t *testing.T) {
 	// Missing packages dir -> ErrToolchainNotFound (NOT ErrValidation), with actionable hint & details.
-	emptyDataDir := t.TempDir()
+	emptyDataDir := canonicalTempDir(t)
 	resolver := NewPackageToolchainResolver(DataDirProviderFunc(func(ctx context.Context) (string, error) {
 		return emptyDataDir, nil
 	}))
@@ -250,5 +262,69 @@ func TestPackageToolchainResolver_ErrorsAndCancellation(t *testing.T) {
 	_, err = resolver3.Resolve(context.Background(), ToolchainRequest{Arch: domain.ArchESP32Xtensa})
 	if err == nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("provider cancel err = %v, want context.Canceled", err)
+	}
+}
+
+type mutableTestClock struct {
+	now time.Time
+}
+
+func (c *mutableTestClock) Now() time.Time                         { return c.now }
+func (c *mutableTestClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
+func TestNewCachedDataDirProvider_CachesSuccessSkipsErrorsAndExpires(t *testing.T) {
+	clk := &mutableTestClock{now: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}
+	calls := 0
+	var retDir string
+	var retErr error
+	inner := DataDirProviderFunc(func(context.Context) (string, error) {
+		calls++
+		return retDir, retErr
+	})
+	cached := NewCachedDataDirProvider(inner, 60*time.Second, clk)
+
+	// Errors are NOT cached.
+	retErr = errors.New("cli failed")
+	if _, err := cached.ArduinoDataDir(context.Background()); err == nil {
+		t.Fatal("expected error")
+	}
+	if _, err := cached.ArduinoDataDir(context.Background()); err == nil {
+		t.Fatal("expected error on retry")
+	}
+	if calls != 2 {
+		t.Fatalf("calls after 2 errors = %d, want 2", calls)
+	}
+
+	// Empty strings are NOT cached.
+	retErr = nil
+	retDir = "   "
+	if got, err := cached.ArduinoDataDir(context.Background()); err != nil || got != "" {
+		t.Fatalf("got (%q, %v), want empty", got, err)
+	}
+	if calls != 3 {
+		t.Fatalf("calls after empty = %d, want 3", calls)
+	}
+
+	// Valid non-empty dir IS cached within TTL.
+	retDir = "/tmp/Arduino15"
+	if got, err := cached.ArduinoDataDir(context.Background()); err != nil || got != "/tmp/Arduino15" {
+		t.Fatalf("got (%q, %v)", got, err)
+	}
+	clk.now = clk.now.Add(30 * time.Second)
+	if got, err := cached.ArduinoDataDir(context.Background()); err != nil || got != "/tmp/Arduino15" {
+		t.Fatalf("got cached (%q, %v)", got, err)
+	}
+	if calls != 4 {
+		t.Fatalf("calls within TTL = %d, want 4", calls)
+	}
+
+	// Expired TTL refreshes.
+	clk.now = clk.now.Add(31 * time.Second)
+	retDir = "/tmp/Arduino15-new"
+	if got, err := cached.ArduinoDataDir(context.Background()); err != nil || got != "/tmp/Arduino15-new" {
+		t.Fatalf("got refreshed (%q, %v)", got, err)
+	}
+	if calls != 5 {
+		t.Fatalf("calls after expiry = %d, want 5", calls)
 	}
 }

@@ -48,6 +48,14 @@ var disallowedShells = map[string]struct{}{
 	"powershell.exe": {},
 	"pwsh":           {},
 	"pwsh.exe":       {},
+	"wscript":        {},
+	"wscript.exe":    {},
+	"cscript":        {},
+	"cscript.exe":    {},
+	"mshta":          {},
+	"mshta.exe":      {},
+	"wsl":            {},
+	"wsl.exe":        {},
 }
 
 var windowsEnvAllowlist = map[string]struct{}{
@@ -177,6 +185,16 @@ func (r *OSRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, er
 	startTime := r.clock.Now()
 	if err := cmd.Start(); err != nil {
 		res := CommandResult{Duration: r.clock.Now().Sub(startTime)}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			res.TimedOut = true
+			res.ExitCode = -1
+			return res, domain.WrapError(
+				domain.ErrTimeout,
+				fmt.Sprintf("command %q timed out before start after %s", binaryBaseName(spec.Binary), timeout),
+				"Check for hung hardware/ports or increase the command timeout if appropriate.",
+				runCtx.Err(),
+			)
+		}
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 			return res, domain.WrapError(
 				domain.ErrCLINotFound,
@@ -214,8 +232,8 @@ func (r *OSRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, er
 	cleanup()
 
 	res := CommandResult{
-		Stdout:          stdoutBuf.Bytes(),
-		Stderr:          stderrBuf.Bytes(),
+		Stdout:          stdoutBuf.TakeBytes(),
+		Stderr:          stderrBuf.TakeBytes(),
 		Duration:        r.clock.Now().Sub(startTime),
 		StdoutTruncated: stdoutBuf.Truncated(),
 		StderrTruncated: stderrBuf.Truncated(),
@@ -288,6 +306,9 @@ func validateSpec(spec CommandSpec) error {
 			fmt.Sprintf("shell execution via %q is forbidden", base),
 			"Invoke the target executable directly with an explicit argument slice.",
 		)
+	}
+	if err := validateBinaryTarget(spec.Binary); err != nil {
+		return err
 	}
 	for i, arg := range spec.Args {
 		if strings.ContainsRune(arg, '\x00') {

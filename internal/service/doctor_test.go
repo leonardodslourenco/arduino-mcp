@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -302,9 +303,13 @@ func TestBoardList_EnrichesActiveSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	detectedAddr := p1
+	if runtime.GOOS == "windows" {
+		detectedAddr = strings.ToLower(p1)
+	}
 	h.cli.boardListFn = func(context.Context) ([]arduino.DetectedPort, error) {
 		return []arduino.DetectedPort{
-			{Address: strings.ToLower(p1), Label: p1, Protocol: "serial"},
+			{Address: detectedAddr, Label: p1, Protocol: "serial"},
 		}, nil
 	}
 
@@ -524,5 +529,95 @@ func TestCrashDecode_RawAndSerialBuffer(t *testing.T) {
 	}
 	if out2.Source != "serial_buffer" || !strings.Contains(h.crash.lastReq.CrashLog, "0x400d1234") {
 		t.Fatalf("unexpected serial_buffer decode: out=%+v req=%+v", out2, h.crash.lastReq)
+	}
+
+	// Oversized chip_hint (> 64 chars) rejected.
+	if _, err := h.svc.CrashDecode(context.Background(), CrashDecodeInput{
+		SketchPath: h.sketchDir,
+		CrashLog:   "Guru Meditation Error",
+		ChipHint:   strings.Repeat("a", 65),
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("oversized chip_hint err = %v, want VALIDATION_ERROR", err)
+	}
+}
+
+func TestSketchCompile_ShortCircuitAndBuildPathSafety(t *testing.T) {
+	h := newTestHarness(t)
+
+	// build_path == sketch_path and .git rejected before CLI invocation.
+	cliCalled := false
+	h.cli.compileFn = func(_ context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error) {
+		cliCalled = true
+		return &arduino.CompileResult{
+			Success:   false,
+			FQBN:      req.FQBN,
+			SketchDir: req.SketchDir,
+			BuildPath: req.BuildPath,
+		}, nil
+	}
+	if _, err := h.svc.SketchCompile(context.Background(), CompileInput{
+		SketchPath: h.sketchDir,
+		BuildPath:  h.sketchDir,
+		FQBN:       "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("build_path == sketch_path err = %v, want VALIDATION_ERROR", err)
+	}
+	if _, err := h.svc.SketchCompile(context.Background(), CompileInput{
+		SketchPath: h.sketchDir,
+		BuildPath:  filepath.Join(h.ws, ".git", "out"),
+		FQBN:       "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("build_path in .git err = %v, want VALIDATION_ERROR", err)
+	}
+	if cliCalled {
+		t.Fatalf("CLI Compile must not be invoked when build_path safety check fails")
+	}
+
+	// !res.Success short-circuits before RecordManifest and ComputeAndPersist.
+	out, err := h.svc.SketchCompile(context.Background(), CompileInput{
+		SketchPath: h.sketchDir,
+		FQBN:       "esp32:esp32:esp32",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on !Success result: %v", err)
+	}
+	if out.Success || out.Manifest != nil || out.Memory != nil || len(out.Warnings) != 0 {
+		t.Fatalf("expected short-circuit without manifest/memory/warnings, got %+v", out)
+	}
+}
+
+func TestCrashDecode_UsesReadLatestWindow(t *testing.T) {
+	h := newTestHarness(t)
+	p := validPort()
+
+	var sb strings.Builder
+	for i := 1; i <= maxSerialReadLimit+10; i++ {
+		if i == maxSerialReadLimit+10 {
+			sb.WriteString("LATEST_CRASH_MARKER Backtrace: 0x400d9999:0x3ffb0000\n")
+		} else {
+			sb.WriteString("old noise line\n")
+		}
+	}
+	h.opener.ports[strings.ToUpper(p)] = newPipeSerialPort(sb.String())
+	if _, err := h.svc.SerialMonitorStart(context.Background(), SerialStartInput{Port: p}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		latest, _ := h.svc.SerialMonitorRead(context.Background(), SerialReadInput{Port: p, Limit: 1})
+		if latest.NextCursor >= uint64(maxSerialReadLimit+10) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	out, err := h.svc.CrashDecode(context.Background(), CrashDecodeInput{
+		SketchPath: h.sketchDir,
+		Port:       p,
+	})
+	if err != nil {
+		t.Fatalf("CrashDecode(serial_buffer large) error = %v", err)
+	}
+	if out.Source != "serial_buffer" || !strings.Contains(h.crash.lastReq.CrashLog, "LATEST_CRASH_MARKER") {
+		t.Fatalf("expected ReadLatest to include newest marker, got len=%d", len(h.crash.lastReq.CrashLog))
 	}
 }

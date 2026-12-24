@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 	"github.com/leonardodslourenco/arduino-mcp/internal/execx"
@@ -21,6 +24,7 @@ const (
 	defaultUploadTimeout   = 120 * time.Second
 	defaultMetadataCap     = 2 * 1024 * 1024
 	defaultBuildOutputCap  = 4 * 1024 * 1024
+	maxErrorDetailBytes    = 64 * 1024
 )
 
 var allowedWarningsLevels = map[string]struct{}{
@@ -54,22 +58,17 @@ type CLIAdapter struct {
 	runner     execx.CommandRunner
 	guard      fsguard.PathGuard
 	binaryPath string
-	clock      domain.Clock
 }
 
 // NewCLIAdapter creates a CLIAdapter backed by runner and workspace PathGuard.
-func NewCLIAdapter(runner execx.CommandRunner, guard fsguard.PathGuard, binaryPath string, clock domain.Clock) *CLIAdapter {
+func NewCLIAdapter(runner execx.CommandRunner, guard fsguard.PathGuard, binaryPath string, _ domain.Clock) *CLIAdapter {
 	if strings.TrimSpace(binaryPath) == "" {
 		binaryPath = defaultBinaryPath
-	}
-	if clock == nil {
-		clock = domain.RealClock{}
 	}
 	return &CLIAdapter{
 		runner:     runner,
 		guard:      guard,
 		binaryPath: binaryPath,
-		clock:      clock,
 	}
 }
 
@@ -342,6 +341,16 @@ func (a *CLIAdapter) Compile(ctx context.Context, req CompileRequest) (*CompileR
 			return nil, err
 		}
 	}
+	if strings.HasPrefix(sketchAbs, "-") {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("sketch path must not start with '-': %q", sketchAbs),
+			"Provide a sketch directory path that does not begin with a hyphen.",
+		)
+	}
+	if err := validateBuildPathSafety(sketchAbs, buildAbs); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(buildAbs, 0o755); err != nil {
 		return nil, domain.WrapError(
 			domain.ErrInternal,
@@ -396,13 +405,14 @@ func (a *CLIAdapter) Compile(ctx context.Context, req CompileRequest) (*CompileR
 				domain.ErrCompileFailed,
 				fmt.Sprintf("sketch compilation failed (exit code %d)", res.ExitCode),
 				"Inspect stderr/stdout details for compiler or core installation errors.",
-			).WithDetails(map[string]any{
+			).WithDetails(setBoundedDetails(map[string]any{
 				"fqbn":       req.FQBN,
 				"build_path": buildAbs,
 				"exit_code":  res.ExitCode,
-				"stdout":     string(res.Stdout),
-				"stderr":     string(res.Stderr),
-			})
+			}, map[string]string{
+				"stdout": string(res.Stdout),
+				"stderr": string(res.Stderr),
+			}))
 		}
 		return nil, domain.WrapError(
 			domain.ErrParseJSON,
@@ -417,16 +427,17 @@ func (a *CLIAdapter) Compile(ctx context.Context, req CompileRequest) (*CompileR
 			domain.ErrCompileFailed,
 			firstNonEmpty(raw.Error, fmt.Sprintf("sketch compilation failed (exit code %d)", res.ExitCode)),
 			"Inspect compiler_err diagnostics and fix the sketch or board configuration errors.",
-		).WithDetails(map[string]any{
-			"fqbn":         req.FQBN,
-			"sketch_dir":   sketchAbs,
-			"build_path":   buildAbs,
-			"exit_code":    res.ExitCode,
-			"error":        raw.Error,
+		).WithDetails(setBoundedDetails(map[string]any{
+			"fqbn":       req.FQBN,
+			"sketch_dir": sketchAbs,
+			"build_path": buildAbs,
+			"exit_code":  res.ExitCode,
+			"error":      raw.Error,
+		}, map[string]string{
 			"compiler_out": raw.CompilerOut,
 			"compiler_err": raw.CompilerErr,
 			"stderr":       string(res.Stderr),
-		})
+		}))
 	}
 
 	props := map[string]string(raw.BuilderResult.BuildProperties)
@@ -550,14 +561,15 @@ func (a *CLIAdapter) Upload(ctx context.Context, req UploadRequest) (*UploadResu
 	combinedStderr := firstNonEmpty(raw.Stderr, string(res.Stderr))
 
 	if res.ExitCode != 0 || raw.Error != "" {
-		details := map[string]any{
+		details := setBoundedDetails(map[string]any{
 			"fqbn":      req.FQBN,
 			"port":      req.Port,
 			"exit_code": res.ExitCode,
 			"error":     raw.Error,
-			"stdout":    combinedStdout,
-			"stderr":    combinedStderr,
-		}
+		}, map[string]string{
+			"stdout": combinedStdout,
+			"stderr": combinedStderr,
+		})
 		if isPortAccessDenied(raw.Error, combinedStderr, combinedStdout, string(res.Stderr)) {
 			return nil, domain.NewError(
 				domain.ErrPortAccessDenied,
@@ -615,13 +627,91 @@ func isPortAccessDenied(parts ...string) bool {
 }
 
 func commandFailureDetails(res execx.CommandResult) map[string]any {
-	return map[string]any{
+	return setBoundedDetails(map[string]any{
 		"exit_code":        res.ExitCode,
-		"stdout":           string(res.Stdout),
-		"stderr":           string(res.Stderr),
 		"stdout_truncated": res.StdoutTruncated,
 		"stderr_truncated": res.StderrTruncated,
+	}, map[string]string{
+		"stdout": string(res.Stdout),
+		"stderr": string(res.Stderr),
+	})
+}
+
+func validateBuildPathSafety(sketchAbs, buildAbs string) error {
+	if isSameOrAncestorPath(buildAbs, sketchAbs) {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("build_path %q must not equal or contain sketch directory %q", buildAbs, sketchAbs),
+			"Choose a dedicated build directory separate from (and not an ancestor of) the sketch folder.",
+		)
 	}
+	if hasGitSegment(buildAbs) {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("build_path %q must not target a .git directory", buildAbs),
+			"Choose a build directory outside .git metadata.",
+		)
+	}
+	if fi, err := os.Stat(buildAbs); err == nil && !fi.IsDir() {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("build_path %q exists and is not a directory", buildAbs),
+			"Choose a directory path for build_path.",
+		)
+	}
+	return nil
+}
+
+func isSameOrAncestorPath(candidate, target string) bool {
+	c := filepath.Clean(candidate)
+	t := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		c = strings.ToLower(c)
+		t = strings.ToLower(t)
+	}
+	if c == t {
+		return true
+	}
+	sep := string(os.PathSeparator)
+	if !strings.HasSuffix(c, sep) {
+		c += sep
+	}
+	return strings.HasPrefix(t, c)
+}
+
+func hasGitSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(filepath.ToSlash(filepath.Clean(p)), func(r rune) bool { return r == '/' }) {
+		if runtime.GOOS == "windows" {
+			if strings.EqualFold(seg, ".git") {
+				return true
+			}
+		} else if seg == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
+func setBoundedDetails(dst map[string]any, fields map[string]string) map[string]any {
+	for k, v := range fields {
+		bounded, truncated := boundDetailTail(v, maxErrorDetailBytes)
+		dst[k] = bounded
+		if truncated {
+			dst[k+"_details_truncated"] = true
+		}
+	}
+	return dst
+}
+
+func boundDetailTail(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:], true
 }
 
 func firstNonEmpty(values ...string) string {

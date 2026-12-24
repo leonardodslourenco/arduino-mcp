@@ -177,9 +177,15 @@ func (g *rootGuard) Resolve(rawPath string, opts ResolveOpts) (string, error) {
 
 	cur := g.canonicalRoot
 	if isAbs {
-		cur = rootPrefix
+		if relElems, ok := stripCanonicalRootPrefix(g.canonicalRoot, rootPrefix, elems); ok {
+			cur = g.canonicalRoot
+			elems = relElems
+		} else {
+			cur = rootPrefix
+		}
 	}
 	missingMode := false
+	deepestExisting := ""
 
 	for _, seg := range elems {
 		if seg == "" || seg == "." {
@@ -191,24 +197,58 @@ func (g *rootGuard) Resolve(rawPath string, opts ResolveOpts) (string, error) {
 		}
 
 		next := filepath.Join(cur, seg)
-		_, lstatErr := os.Lstat(next)
+		fi, lstatErr := os.Lstat(next)
 		if lstatErr == nil {
-			resolved, evalErr := evalCanonicalPath(next)
-			if evalErr != nil {
-				// Entry exists on disk (e.g., dangling symlink or broken NTFS junction)
-				// but cannot be resolved to a valid canonical target inside the root.
-				return "", domain.WrapError(
-					domain.ErrWorkspaceEscape,
-					fmt.Sprintf("path %q traverses an unresolvable or dangling link", rawPath),
-					"Remove broken symlinks/junctions or provide a direct path inside the root.",
-					evalErr,
-				)
+			if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				resolved, evalErr := evalCanonicalPath(next)
+				if evalErr != nil {
+					if !isWithinRoot(g.canonicalRoot, next) {
+						return "", domain.NewError(
+							domain.ErrWorkspaceEscape,
+							fmt.Sprintf("path %q escapes allowed root", rawPath),
+							"All paths must stay within the allowed root directory.",
+						)
+					}
+					// Entry exists inside the root (e.g., dangling symlink or broken NTFS junction)
+					// but cannot be resolved to a valid canonical target inside the root.
+					return "", domain.WrapError(
+						domain.ErrWorkspaceEscape,
+						fmt.Sprintf("path %q traverses an unresolvable or dangling link", rawPath),
+						"Remove broken symlinks/junctions or provide a direct path inside the root.",
+						evalErr,
+					)
+				}
+				cur = filepath.Clean(resolved)
+				deepestExisting = ""
+				continue
 			}
-			cur = filepath.Clean(resolved)
+			cur = next
+			deepestExisting = next
 			continue
 		}
 
 		if errors.Is(lstatErr, os.ErrNotExist) {
+			if deepestExisting != "" {
+				resolved, evalErr := evalCanonicalPath(deepestExisting)
+				if evalErr != nil {
+					if !isWithinRoot(g.canonicalRoot, deepestExisting) {
+						return "", domain.NewError(
+							domain.ErrWorkspaceEscape,
+							fmt.Sprintf("path %q escapes allowed root", rawPath),
+							"All paths must stay within the allowed root directory.",
+						)
+					}
+					return "", domain.WrapError(
+						domain.ErrWorkspaceEscape,
+						fmt.Sprintf("path %q traverses an unresolvable or dangling link", rawPath),
+						"Remove broken symlinks/junctions or provide a direct path inside the root.",
+						evalErr,
+					)
+				}
+				cur = filepath.Clean(resolved)
+				deepestExisting = ""
+				next = filepath.Join(cur, seg)
+			}
 			missingMode = true
 			cur = next
 			continue
@@ -235,6 +275,26 @@ func (g *rootGuard) Resolve(rawPath string, opts ResolveOpts) (string, error) {
 			"Verify path permissions and existence.",
 			lstatErr,
 		)
+	}
+
+	if deepestExisting != "" {
+		resolved, evalErr := evalCanonicalPath(deepestExisting)
+		if evalErr != nil {
+			if !isWithinRoot(g.canonicalRoot, deepestExisting) {
+				return "", domain.NewError(
+					domain.ErrWorkspaceEscape,
+					fmt.Sprintf("path %q escapes allowed root", rawPath),
+					"All paths must stay within the allowed root directory.",
+				)
+			}
+			return "", domain.WrapError(
+				domain.ErrWorkspaceEscape,
+				fmt.Sprintf("path %q traverses an unresolvable or dangling link", rawPath),
+				"Remove broken symlinks/junctions or provide a direct path inside the root.",
+				evalErr,
+			)
+		}
+		cur = filepath.Clean(resolved)
 	}
 
 	cur = filepath.Clean(cur)

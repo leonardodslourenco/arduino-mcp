@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"unicode/utf16"
@@ -154,5 +155,59 @@ func TestWorkspaceGuard_WindowsJunctionEscape(t *testing.T) {
 	}
 	if filepath.Base(got) != "real-dir" {
 		t.Fatalf("expected canonical target 'real-dir', got %q", got)
+	}
+}
+
+func TestWorkspaceGuard_WindowsReservedNamesTrailingDotsAndOutsideDangling(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	guard, err := fsguard.NewWorkspaceGuard(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validationBad := []string{
+		"NUL",
+		"CON.ino",
+		"sub/COM1",
+		"sub/COM1.txt",
+		"sub/lpt9.h",
+		"sub/aux",
+		"sub/prn ",
+		"trailing.",
+		"trailing ",
+		"sub/bad./file.ino",
+		"sub/bad /file.ino",
+	}
+	for _, p := range validationBad {
+		if _, err := guard.Resolve(p, fsguard.ResolveOpts{}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Errorf("Resolve(%q) = %v, want ErrValidation", p, err)
+		}
+	}
+
+	// Traversal '..' must still return ErrWorkspaceEscape (not ErrValidation).
+	if _, err := guard.Resolve("../escape", fsguard.ResolveOpts{}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Errorf("Resolve(../escape) = %v, want ErrWorkspaceEscape", err)
+	}
+
+	// Dangling junction outside workspace must return generic ErrWorkspaceEscape without dangling-link details.
+	missingTarget := filepath.Join(outside, "gone")
+	if err := os.MkdirAll(missingTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideJunc := filepath.Join(outside, "link-out")
+	if err := createJunction(outsideJunc, missingTarget); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(outsideJunc) })
+	if err := os.Remove(missingTarget); err != nil {
+		t.Fatal(err)
+	}
+	_, err = guard.Resolve(filepath.Join(outsideJunc, "file.ino"), fsguard.ResolveOpts{})
+	if !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("Resolve(outside dangling junction) = %v, want ErrWorkspaceEscape", err)
+	}
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "dangling") {
+		t.Fatalf("outside dangling junction leaked link oracle: %v", err)
 	}
 }

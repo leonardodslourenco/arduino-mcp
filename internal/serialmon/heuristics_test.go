@@ -2,6 +2,7 @@ package serialmon
 
 import (
 	"bytes"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -258,4 +259,15 @@ func TestAnalyze_CrashMarker(t *testing.T) {
 			t.Fatalf("expected recommendation to mention crash_decode, got %q", rep.CrashMarker.Recommendation)
 		}
 	})
+}
+
+func TestNormalizeHeuristicsConfig_NaNAndInf(t *testing.T) {
+	nanCfg := NormalizeHeuristicsConfig(HeuristicsConfig{WrongBaudBadRatio: math.NaN()})
+	if nanCfg.WrongBaudBadRatio != DefaultWrongBaudBadRatio {
+		t.Fatalf("NaN WrongBaudBadRatio = %v, want %v", nanCfg.WrongBaudBadRatio, DefaultWrongBaudBadRatio)
+	}
+	infCfg := NormalizeHeuristicsConfig(HeuristicsConfig{WrongBaudBadRatio: math.Inf(1)})
+	if infCfg.WrongBaudBadRatio != DefaultWrongBaudBadRatio {
+		t.Fatalf("Inf WrongBaudBadRatio = %v, want %v", infCfg.WrongBaudBadRatio, DefaultWrongBaudBadRatio)
+	}
 }

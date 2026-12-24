@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -31,7 +33,6 @@ type config struct {
 	Workspace       string
 	ExtraBuildRoots []*fsguard.ReadOnlyRootGuard
 	CLIBinary       string
-	LogLevel        string
 	SlogLevel       slog.Level
 	MemConfig       memreport.Config
 }
@@ -68,16 +69,20 @@ func run(mcpOut *os.File) error {
 	runner := execx.NewOSRunner(clock)
 	cli := arduino.NewCLIAdapter(runner, wsGuard, cfg.CLIBinary, clock)
 	artResolver := artifacts.NewResolver(wsGuard, cfg.ExtraBuildRoots, clock)
-	tcResolver := crash.NewPackageToolchainResolver(crash.DataDirProviderFunc(func(ctx context.Context) (string, error) {
-		dump, dumpErr := cli.ConfigDump(ctx)
-		if dumpErr != nil {
-			return "", dumpErr
-		}
-		if dump == nil {
-			return "", nil
-		}
-		return dump.DataDir, nil
-	}))
+	tcResolver := crash.NewPackageToolchainResolver(crash.NewCachedDataDirProvider(
+		crash.DataDirProviderFunc(func(ctx context.Context) (string, error) {
+			dump, dumpErr := cli.ConfigDump(ctx)
+			if dumpErr != nil {
+				return "", dumpErr
+			}
+			if dump == nil {
+				return "", nil
+			}
+			return dump.DataDir, nil
+		}),
+		60*time.Second,
+		clock,
+	))
 	crashDecoder := crash.NewAddr2LineDecoder(artResolver, tcResolver, runner)
 	serialCoord := serialmon.NewPortCoordinator(
 		serialmon.NewRealSerialOpener(),
@@ -105,6 +110,13 @@ func run(mcpOut *os.File) error {
 	if err != nil {
 		return fmt.Errorf("init doctor service: %w", err)
 	}
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if closeErr := svc.CloseAll(cleanupCtx); closeErr != nil {
+			logger.Error("service shutdown cleanup returned error", "error", closeErr)
+		}
+	}()
 
 	srv, err := mcpserver.New(svc, mcpserver.Options{
 		Version:    appVersion,
@@ -186,7 +198,6 @@ func loadConfig(getenv func(string) string, getwd func() (string, error)) (confi
 		Workspace:       ws,
 		ExtraBuildRoots: extraRoots,
 		CLIBinary:       cliBin,
-		LogLevel:        logLevelRaw,
 		SlogLevel:       slogLevel,
 		MemConfig:       memCfg,
 	}, nil
@@ -225,7 +236,7 @@ func parseOptionalPct(raw string, def float64, envName string) (float64, error) 
 			err,
 		)
 	}
-	if val <= 0 || val > 100 {
+	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 || val > 100 {
 		return 0, domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("invalid %s value %v: must be in (0, 100]", envName, val),

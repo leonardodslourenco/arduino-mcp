@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
@@ -22,6 +24,7 @@ const (
 	maxCompileTimeoutSeconds = 600
 	maxUploadTimeoutSeconds  = 300
 	maxCrashTimeoutSeconds   = 60
+	maxChipHintLength        = 64
 	defaultSerialReadLimit   = 200
 	maxSerialReadLimit       = 4096
 )
@@ -169,14 +172,30 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ Environmen
 		ActiveSessions:  activeCount,
 	}
 
-	ver, verErr := s.cli.Version(ctx)
+	var (
+		ver    *arduino.VersionInfo
+		verErr error
+		cfg    *arduino.ConfigDumpResult
+		cfgErr error
+		wg     sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		ver, verErr = s.cli.Version(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		cfg, cfgErr = s.cli.ConfigDump(ctx)
+	}()
+	wg.Wait()
+
 	if verErr != nil {
 		out.Issues = append(out.Issues, fmt.Sprintf("arduino-cli version check failed: %v", verErr))
 	} else if ver != nil {
 		out.CLIVersion = ver.VersionString
 	}
 
-	cfg, cfgErr := s.cli.ConfigDump(ctx)
 	if cfgErr != nil {
 		out.Issues = append(out.Issues, fmt.Sprintf("arduino-cli config dump failed: %v", cfgErr))
 	} else if cfg != nil {
@@ -354,6 +373,9 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 			return nil, err
 		}
 	}
+	if err := validateBuildPathSafety(sketchAbs, buildAbs); err != nil {
+		return nil, err
+	}
 
 	res, err := s.cli.Compile(ctx, arduino.CompileRequest{
 		SketchDir:      sketchAbs,
@@ -377,6 +399,9 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 		CompilerErr:  res.CompilerErr,
 		CompilerPath: res.CompilerPath,
 		DurationMS:   res.Duration.Milliseconds(),
+	}
+	if !res.Success {
+		return out, nil
 	}
 
 	manifest, manErr := s.artifacts.RecordManifest(ctx, artifacts.RecordManifestRequest{
@@ -694,6 +719,13 @@ func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*
 			return nil, err
 		}
 	}
+	if len(in.ChipHint) > maxChipHintLength {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("chip_hint exceeds maximum length of %d characters", maxChipHintLength),
+			"Provide a short chip identifier such as esp32s3, esp32c3, or esp8266.",
+		)
+	}
 	timeout, err := validateTimeout(in.TimeoutSeconds, maxCrashTimeoutSeconds, "crash_decode")
 	if err != nil {
 		return nil, err
@@ -709,10 +741,7 @@ func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*
 				"Pass raw crash_log text or specify an active monitored port.",
 			)
 		}
-		readRes, readErr := s.serial.ReadMonitor(serialmon.ReadRequest{
-			Port:  in.Port,
-			Limit: maxSerialReadLimit,
-		})
+		readRes, readErr := s.serial.ReadLatest(in.Port, maxSerialReadLimit)
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -826,15 +855,43 @@ func (s *DoctorService) MemoryReport(ctx context.Context, in MemoryReportInput) 
 
 	snap, err := s.memory.ReadCached(buildPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, domain.WrapError(domain.ErrValidation, "memory snapshot not found", "Run sketch_compile first.", err)
-		}
 		return nil, err
 	}
 	return &MemoryReportOutput{
 		Compiled: false,
 		Snapshot: snap,
 	}, nil
+}
+
+func validateBuildPathSafety(sketchAbs, buildAbs string) error {
+	c := filepath.Clean(buildAbs)
+	t := filepath.Clean(sketchAbs)
+	if runtime.GOOS == "windows" {
+		c = strings.ToLower(c)
+		t = strings.ToLower(t)
+	}
+	sep := string(os.PathSeparator)
+	cPrefix := c
+	if !strings.HasSuffix(cPrefix, sep) {
+		cPrefix += sep
+	}
+	if c == t || strings.HasPrefix(t, cPrefix) {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("build_path %q must not equal or contain sketch directory %q", buildAbs, sketchAbs),
+			"Choose a dedicated build directory separate from (and not an ancestor of) the sketch folder.",
+		)
+	}
+	for _, seg := range strings.FieldsFunc(filepath.ToSlash(filepath.Clean(buildAbs)), func(r rune) bool { return r == '/' }) {
+		if (runtime.GOOS == "windows" && strings.EqualFold(seg, ".git")) || seg == ".git" {
+			return domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("build_path %q must not target a .git directory", buildAbs),
+				"Choose a build directory outside .git metadata.",
+			)
+		}
+	}
+	return nil
 }
 
 func validateTimeout(seconds, maxSeconds int, op string) (time.Duration, error) {

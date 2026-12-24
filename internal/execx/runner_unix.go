@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+func validateBinaryTarget(string) error {
+	return nil
+}
+
 func setupProcessTree(cmd *exec.Cmd) (afterStart func(*exec.Cmd) error, cleanup func(), err error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second

@@ -25,7 +25,7 @@ func testPortVariant(n int) string {
 	if runtime.GOOS == "windows" {
 		return fmt.Sprintf(`\\.\com%d`, n)
 	}
-	return fmt.Sprintf("/dev//ttyUSB%d", n)
+	return fmt.Sprintf("/dev/ttyUSB%d", n)
 }
 
 func TestCoordinator_MonitorLifecycleAndBusyState(t *testing.T) {
@@ -758,4 +758,61 @@ func TestCoordinator_WithUploadLock_PanicRecovery(t *testing.T) {
 			t.Fatalf("expected WithUploadLock to succeed after reopen panic recovery, got %v", err)
 		}
 	})
+}
+
+func TestCoordinator_BoundedClosedSessionsReadLatestAndNilCtx(t *testing.T) {
+	opener := newFakeSerialOpener()
+	opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) {
+		return nil, errors.New("port not found")
+	}
+	coord := NewPortCoordinator(opener)
+
+	// Repeated failed opens across > maxClosedSessions distinct ports must bound map size.
+	for i := 1; i <= maxClosedSessions+20; i++ {
+		_, _ = coord.StartMonitor(nil, StartRequest{Port: testPort(i), BaudRate: 115200})
+	}
+	coord.mu.Lock()
+	n := len(coord.sessions)
+	coord.mu.Unlock()
+	if n > maxClosedSessions {
+		t.Fatalf("closed sessions = %d, want <= %d", n, maxClosedSessions)
+	}
+
+	// nil ctx safety on StopMonitor, WithUploadLock, CloseAll.
+	p := testPort(1)
+	if _, err := coord.StopMonitor(nil, p); err != nil {
+		t.Fatalf("StopMonitor(nil ctx) error = %v", err)
+	}
+	if _, err := coord.WithUploadLock(nil, UploadLockRequest{Port: p}, func(context.Context) (UploadOutcome, error) {
+		return UploadOutcome{}, nil
+	}); err != nil {
+		t.Fatalf("WithUploadLock(nil ctx) error = %v", err)
+	}
+
+	// ReadLatest returns the newest limit entries.
+	port := newFakeSerialPort()
+	opener2 := newFakeSerialOpener()
+	opener2.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+	coord2 := NewPortCoordinator(opener2)
+	if _, err := coord2.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+		t.Fatal(err)
+	}
+	port.Push([]byte("l1\nl2\nl3\nl4\nl5\n"))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && coord2.Status(p).Buffer.TotalEntries < 5 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	latest, err := coord2.ReadLatest(p, 2)
+	if err != nil {
+		t.Fatalf("ReadLatest error = %v", err)
+	}
+	if len(latest.Entries) != 2 || latest.Entries[0].Text != "l4" || latest.Entries[1].Text != "l5" {
+		t.Fatalf("ReadLatest got %+v, want l4/l5", latest.Entries)
+	}
+	if err := coord2.CloseAll(nil); err != nil {
+		t.Fatalf("CloseAll(nil ctx) error = %v", err)
+	}
+	if err := coord.CloseAll(nil); err != nil {
+		t.Fatalf("CloseAll(nil ctx) error = %v", err)
+	}
 }

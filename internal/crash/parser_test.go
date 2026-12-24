@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
@@ -548,6 +549,48 @@ func TestParse_MultiCrashErrorsCapsAndFQBN(t *testing.T) {
 		}
 		if !reflect.DeepEqual(parsed.Addresses, []string{"0x400d1234"}) {
 			t.Fatalf("Addresses = %v, want [0x400d1234]", parsed.Addresses)
+		}
+	})
+
+	t.Run("tail slice stays valid UTF-8", func(t *testing.T) {
+		// Pad with multi-byte rune and NO internal newline so MaxCrashLogBytes slice lands mid-rune
+		// and directly reaches the RawExcerpt without being skipped by newline alignment.
+		tail := "x" + strings.Repeat("é", MaxCrashLogBytes/2+10) + " Guru Meditation Error: Core 0 panic'ed (LoadProhibited).\n"
+		parsed, err := Parse(tail, ParseOptions{})
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+		if !utf8.ValidString(parsed.RawExcerpt) {
+			t.Fatalf("RawExcerpt contains invalid UTF-8 after tail slicing")
+		}
+	})
+
+	t.Run("bounds ExceptionReason and ExceptionDetail to 1024 bytes", func(t *testing.T) {
+		huge := strings.Repeat("X", 2048)
+		raw := "Guru Meditation Error: Core 0 panic'ed (" + huge + ").\nCORRUPT HEAP: " + huge + "\n"
+		parsed, err := Parse(raw, ParseOptions{})
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+		if len(parsed.ExceptionReason) > 1024 {
+			t.Fatalf("ExceptionReason len = %d, want <= 1024", len(parsed.ExceptionReason))
+		}
+		if len(parsed.ExceptionDetail) > 1024 {
+			t.Fatalf("ExceptionDetail len = %d, want <= 1024", len(parsed.ExceptionDetail))
+		}
+	})
+
+	t.Run("anchored task WDT bullet ignores hyphenated words like ESP-IDF", func(t *testing.T) {
+		raw := "E (1234) task_wdt: Task watchdog got triggered. The following tasks did not reset the watchdog in time:\n" +
+			"E (1234) task_wdt:  - IDLE0 (CPU 0)\n" +
+			"E (1234) task_wdt: ESP-IDF version v5.1\n" +
+			"E (1234) task_wdt: Aborting.\n"
+		parsed, err := Parse(raw, ParseOptions{})
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+		if !reflect.DeepEqual(parsed.StarvingTasks, []string{"IDLE0"}) {
+			t.Fatalf("StarvingTasks = %v, want [IDLE0]", parsed.StarvingTasks)
 		}
 	})
 

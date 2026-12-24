@@ -93,6 +93,10 @@ func parseRISCV(lines []string, p *ParsedCrash) {
 	stackTruncated := false
 
 	var stackAddrs []string
+	ranges, ok := riscvRangesByChip[normalizeChipHint(p.ChipHint)]
+	if !ok {
+		ranges = riscvRangesUnion
+	}
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -143,7 +147,7 @@ func parseRISCV(lines []string, p *ParsedCrash) {
 					continue
 				}
 				hasStackWords = true
-				if isRISCVExecAddr(val, p.ChipHint) {
+				if isRISCVExecAddrInRanges(val, ranges) {
 					stackAddrs = append(stackAddrs, norm)
 				}
 			}
@@ -182,12 +186,12 @@ func parseRISCV(lines []string, p *ParsedCrash) {
 
 	var candidates []string
 	if mepc, ok := p.Registers["MEPC"]; ok {
-		if val, norm, valid := normalizeHexAddr(mepc); valid && !isIgnoredSentinelAddr(val) && isRISCVExecAddr(val, p.ChipHint) {
+		if val, norm, valid := normalizeHexAddr(mepc); valid && !isIgnoredSentinelAddr(val) && isRISCVExecAddrInRanges(val, ranges) {
 			candidates = append(candidates, norm)
 		}
 	}
 	if ra, ok := p.Registers["RA"]; ok {
-		if val, norm, valid := normalizeHexAddr(ra); valid && !isIgnoredSentinelAddr(val) && isRISCVExecAddr(val, p.ChipHint) {
+		if val, norm, valid := normalizeHexAddr(ra); valid && !isIgnoredSentinelAddr(val) && isRISCVExecAddrInRanges(val, ranges) {
 			candidates = append(candidates, norm)
 		}
 	}
@@ -210,14 +214,10 @@ func parseRISCV(lines []string, p *ParsedCrash) {
 	}
 }
 
-func isRISCVExecAddr(addr uint32, chipHint string) bool {
+func isRISCVExecAddrInRanges(addr uint32, ranges []addrRange) bool {
 	// RV32IMC compressed instructions are 2-byte aligned; never enforce 4-byte alignment.
 	if addr&1 != 0 {
 		return false
-	}
-	ranges, ok := riscvRangesByChip[normalizeChipHint(chipHint)]
-	if !ok {
-		ranges = riscvRangesUnion
 	}
 	return inAnyAddrRange(addr, ranges)
 }

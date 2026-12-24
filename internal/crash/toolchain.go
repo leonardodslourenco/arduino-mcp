@@ -8,10 +8,67 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
+
+// NewCachedDataDirProvider wraps inner with a mutex-protected TTL cache.
+// Errors and empty/whitespace-only directory values are never cached.
+func NewCachedDataDirProvider(inner DataDirProvider, ttl time.Duration, clock domain.Clock) DataDirProvider {
+	if inner == nil {
+		return nil
+	}
+	if ttl <= 0 {
+		return inner
+	}
+	if clock == nil {
+		clock = domain.RealClock{}
+	}
+	return &cachedDataDirProvider{
+		inner: inner,
+		ttl:   ttl,
+		clock: clock,
+	}
+}
+
+type cachedDataDirProvider struct {
+	inner DataDirProvider
+	ttl   time.Duration
+	clock domain.Clock
+
+	mu        sync.Mutex
+	cachedDir string
+	expiresAt time.Time
+}
+
+func (p *cachedDataDirProvider) ArduinoDataDir(ctx context.Context) (string, error) {
+	now := p.clock.Now()
+	p.mu.Lock()
+	if p.cachedDir != "" && now.Before(p.expiresAt) {
+		dir := p.cachedDir
+		p.mu.Unlock()
+		return dir, nil
+	}
+	p.mu.Unlock()
+
+	dir, err := p.inner.ArduinoDataDir(ctx)
+	if err != nil {
+		return "", err
+	}
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return "", nil
+	}
+
+	p.mu.Lock()
+	p.cachedDir = trimmed
+	p.expiresAt = p.clock.Now().Add(p.ttl)
+	p.mu.Unlock()
+	return trimmed, nil
+}
 
 // PackageToolchainResolver discovers addr2line executables strictly inside
 // <ArduinoDataDir>/packages following ADR-003 precedence rules.
@@ -209,26 +266,34 @@ func probeVersionedTool(
 		return nil, false
 	}
 
-	var versions []string
+	type tokenizedVersion struct {
+		name   string
+		tokens []versionToken
+	}
+	var versions []tokenizedVersion
 	for _, entry := range entries {
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-			versions = append(versions, entry.Name())
+			name := entry.Name()
+			versions = append(versions, tokenizedVersion{
+				name:   name,
+				tokens: tokenizeVersion(name),
+			})
 		}
 	}
 	sort.Slice(versions, func(i, j int) bool {
-		return CompareToolchainVersions(versions[i], versions[j]) > 0
+		return compareTokenizedVersions(versions[i].name, versions[i].tokens, versions[j].name, versions[j].tokens) > 0
 	})
 
 	for _, ver := range versions {
 		for _, base := range binNames {
-			relBin := filepath.Join(toolRelDir, ver, "bin", base+suffix)
+			relBin := filepath.Join(toolRelDir, ver.name, "bin", base+suffix)
 			if resolved, ok := validateToolchainBinary(guard, relBin); ok {
 				return &ToolchainResolution{
 					Addr2LinePath: resolved,
 					DataDir:       dataDir,
 					PackagesRoot:  guard.Root(),
 					Source:        source,
-					Version:       ver,
+					Version:       ver.name,
 				}, true
 			}
 		}
@@ -320,8 +385,10 @@ var eofVersionToken = versionToken{rank: 1}
 // weak ordering suitable for sort.Slice, supporting arbitrary-length decimal runs
 // and Espressif version tags.
 func CompareToolchainVersions(a, b string) int {
-	ta := tokenizeVersion(a)
-	tb := tokenizeVersion(b)
+	return compareTokenizedVersions(a, tokenizeVersion(a), b, tokenizeVersion(b))
+}
+
+func compareTokenizedVersions(a string, ta []versionToken, b string, tb []versionToken) int {
 
 	limit := len(ta)
 	if len(tb) > limit {

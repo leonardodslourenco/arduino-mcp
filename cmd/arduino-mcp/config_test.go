@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -26,8 +27,8 @@ func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
 	if cfg.CLIBinary != "arduino-cli" {
 		t.Errorf("CLIBinary = %q, want arduino-cli", cfg.CLIBinary)
 	}
-	if cfg.LogLevel != "info" {
-		t.Errorf("LogLevel = %q, want info", cfg.LogLevel)
+	if cfg.SlogLevel != slog.LevelInfo {
+		t.Errorf("SlogLevel = %v, want %v", cfg.SlogLevel, slog.LevelInfo)
 	}
 	if cfg.MemConfig.WarnPct != 80 || cfg.MemConfig.CriticalPct != 90 {
 		t.Errorf("MemConfig = %+v, want 80/90", cfg.MemConfig)
@@ -52,7 +53,7 @@ func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig(custom) error = %v", err)
 	}
-	if cfg2.CLIBinary != "/custom/arduino-cli" || cfg2.LogLevel != "debug" {
+	if cfg2.CLIBinary != "/custom/arduino-cli" || cfg2.SlogLevel != slog.LevelDebug {
 		t.Errorf("unexpected cfg2: %+v", cfg2)
 	}
 	if len(cfg2.ExtraBuildRoots) != 1 {
@@ -78,6 +79,8 @@ func TestLoadConfig_ValidationErrors(t *testing.T) {
 		{"warn greater than critical", map[string]string{"ARDUINO_MCP_MEM_WARN_PCT": "95", "ARDUINO_MCP_MEM_CRITICAL_PCT": "90"}},
 		{"nonexistent extra root", map[string]string{"ARDUINO_MCP_EXTRA_BUILD_ROOTS": ws + string(os.PathSeparator) + "does-not-exist-xyz"}},
 		{"nan warn", map[string]string{"ARDUINO_MCP_MEM_WARN_PCT": "NaN"}},
+		{"inf warn", map[string]string{"ARDUINO_MCP_MEM_WARN_PCT": "+Inf"}},
+		{"neg inf critical", map[string]string{"ARDUINO_MCP_MEM_CRITICAL_PCT": "-Inf"}},
 	}
 
 	for _, tc := range cases {

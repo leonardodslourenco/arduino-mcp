@@ -1,7 +1,9 @@
 package serialmon
 
 import (
+	"bytes"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -53,7 +55,7 @@ func NormalizeHeuristicsConfig(cfg HeuristicsConfig) HeuristicsConfig {
 	if cfg.WrongBaudMinBytes <= 0 {
 		cfg.WrongBaudMinBytes = DefaultWrongBaudMinBytes
 	}
-	if cfg.WrongBaudBadRatio <= 0 || cfg.WrongBaudBadRatio >= 1 {
+	if math.IsNaN(cfg.WrongBaudBadRatio) || math.IsInf(cfg.WrongBaudBadRatio, 0) || cfg.WrongBaudBadRatio <= 0 || cfg.WrongBaudBadRatio >= 1 {
 		cfg.WrongBaudBadRatio = DefaultWrongBaudBadRatio
 	}
 	if cfg.SilenceThreshold <= 0 {
@@ -128,14 +130,15 @@ type DiagnoseReport struct {
 // Analyze evaluates boot-loop, wrong-baud, serial-silence, and crash-marker heuristics.
 func Analyze(port string, cfg HeuristicsConfig, input AnalysisInput) DiagnoseReport {
 	norm := NormalizeHeuristicsConfig(cfg)
+	bootLoop, crashMarker := analyzeEntries(norm, input)
 	return DiagnoseReport{
 		Port:        port,
 		State:       input.PortState,
 		CheckedAt:   input.Now,
-		BootLoop:    analyzeBootLoop(norm, input),
+		BootLoop:    bootLoop,
 		WrongBaud:   analyzeWrongBaud(norm, input),
 		Silence:     analyzeSilence(norm, input),
-		CrashMarker: analyzeCrashMarkers(input.Entries),
+		CrashMarker: crashMarker,
 	}
 }
 
@@ -144,14 +147,13 @@ type bootSigMatch struct {
 	bootGroup bool // true for coalescable boot-header sub-signatures (esp_rom, ets, rst)
 }
 
-func matchBootSignature(line string) (bootSigMatch, bool) {
-	lower := strings.ToLower(line)
+func matchBootSignatureLower(line, lower string) (bootSigMatch, bool) {
 	switch {
 	case strings.Contains(lower, "esp-rom:"):
 		return bootSigMatch{name: "esp_rom", bootGroup: true}, true
-	case etsBootRegex.MatchString(line):
+	case strings.Contains(lower, "ets") && etsBootRegex.MatchString(line):
 		return bootSigMatch{name: "ets", bootGroup: true}, true
-	case bootRstHexRegex.MatchString(line):
+	case strings.Contains(lower, "rst:0x") && bootRstHexRegex.MatchString(line):
 		return bootSigMatch{name: "rst", bootGroup: true}, true
 	case strings.Contains(lower, "guru meditation error"):
 		return bootSigMatch{name: "guru_meditation"}, true
@@ -163,81 +165,144 @@ func matchBootSignature(line string) (bootSigMatch, bool) {
 		return bootSigMatch{name: "int_wdt"}, true
 	case strings.Contains(lower, "brownout"):
 		return bootSigMatch{name: "brownout"}, true
-	case rstCauseRegex.MatchString(line):
+	case strings.Contains(lower, "rst cause:") && rstCauseRegex.MatchString(line):
 		return bootSigMatch{name: "rst_cause"}, true
 	default:
 		return bootSigMatch{}, false
 	}
 }
 
-func analyzeBootLoop(cfg HeuristicsConfig, input AnalysisInput) BootLoopReport {
-	rep := BootLoopReport{
+func analyzeEntries(cfg HeuristicsConfig, input AnalysisInput) (BootLoopReport, CrashMarkerReport) {
+	bootRep := BootLoopReport{
 		Window: cfg.BootLoopWindow,
 	}
+	var crashRep CrashMarkerReport
+
 	var windowStart time.Time
 	if !input.Now.IsZero() {
 		windowStart = input.Now.Add(-cfg.BootLoopWindow)
 	}
 
-	seenSig := make(map[string]struct{})
+	var seenBootSig map[string]struct{}
 	var sigOrder []string
 	var lastBootGroupTime time.Time
-	groupSeen := make(map[string]struct{})
+	var groupSeen map[string]struct{}
+	var seenCrash map[string]struct{}
+
+	addCrash := func(name string, seq uint64) {
+		if seenCrash == nil {
+			seenCrash = make(map[string]struct{})
+		}
+		if _, exists := seenCrash[name]; !exists {
+			seenCrash[name] = struct{}{}
+			crashRep.Markers = append(crashRep.Markers, name)
+		}
+		if seq > crashRep.LatestSeq {
+			crashRep.LatestSeq = seq
+		}
+		crashRep.Detected = true
+	}
 
 	for _, entry := range input.Entries {
-		if !windowStart.IsZero() && !entry.Timestamp.IsZero() && entry.Timestamp.Before(windowStart) {
-			continue
-		}
-		sig, ok := matchBootSignature(entry.Text)
-		if !ok {
-			continue
-		}
-		if _, exists := seenSig[sig.name]; !exists {
-			seenSig[sig.name] = struct{}{}
-			sigOrder = append(sigOrder, sig.name)
-		}
+		lower := strings.ToLower(entry.Text)
 
-		// Coalesce distinct boot-header sub-signatures (esp_rom, ets, rst) within BootEventCoalesce.
-		if sig.bootGroup {
-			withinWindow := !lastBootGroupTime.IsZero() &&
-				!entry.Timestamp.IsZero() &&
-				entry.Timestamp.Sub(lastBootGroupTime) <= cfg.BootEventCoalesce &&
-				entry.Timestamp.Sub(lastBootGroupTime) >= 0
-			_, dupInGroup := groupSeen[sig.name]
-			if withinWindow && !dupInGroup {
-				groupSeen[sig.name] = struct{}{}
-				if entry.Timestamp.After(rep.LastSeen) {
-					rep.LastSeen = entry.Timestamp
+		// Boot-loop check (bounded to windowStart).
+		inWindow := windowStart.IsZero() || entry.Timestamp.IsZero() || !entry.Timestamp.Before(windowStart)
+		if inWindow {
+			if sig, ok := matchBootSignatureLower(entry.Text, lower); ok {
+				if seenBootSig == nil {
+					seenBootSig = make(map[string]struct{})
 				}
-				continue
+				if _, exists := seenBootSig[sig.name]; !exists {
+					seenBootSig[sig.name] = struct{}{}
+					sigOrder = append(sigOrder, sig.name)
+				}
+
+				if sig.bootGroup {
+					withinWindow := !lastBootGroupTime.IsZero() &&
+						!entry.Timestamp.IsZero() &&
+						entry.Timestamp.Sub(lastBootGroupTime) <= cfg.BootEventCoalesce &&
+						entry.Timestamp.Sub(lastBootGroupTime) >= 0
+					if groupSeen == nil {
+						groupSeen = make(map[string]struct{})
+					}
+					_, dupInGroup := groupSeen[sig.name]
+					if withinWindow && !dupInGroup {
+						groupSeen[sig.name] = struct{}{}
+						if entry.Timestamp.After(bootRep.LastSeen) {
+							bootRep.LastSeen = entry.Timestamp
+						}
+					} else {
+						clear(groupSeen)
+						groupSeen[sig.name] = struct{}{}
+						lastBootGroupTime = entry.Timestamp
+						bootRep.EventCount++
+						if !entry.Timestamp.IsZero() {
+							if bootRep.FirstSeen.IsZero() || entry.Timestamp.Before(bootRep.FirstSeen) {
+								bootRep.FirstSeen = entry.Timestamp
+							}
+							if entry.Timestamp.After(bootRep.LastSeen) {
+								bootRep.LastSeen = entry.Timestamp
+							}
+						}
+					}
+				} else {
+					if groupSeen != nil {
+						clear(groupSeen)
+					}
+					lastBootGroupTime = time.Time{}
+					bootRep.EventCount++
+					if !entry.Timestamp.IsZero() {
+						if bootRep.FirstSeen.IsZero() || entry.Timestamp.Before(bootRep.FirstSeen) {
+							bootRep.FirstSeen = entry.Timestamp
+						}
+						if entry.Timestamp.After(bootRep.LastSeen) {
+							bootRep.LastSeen = entry.Timestamp
+						}
+					}
+				}
 			}
-			// Start a new coalesced boot event.
-			clear(groupSeen)
-			groupSeen[sig.name] = struct{}{}
-			lastBootGroupTime = entry.Timestamp
-		} else {
-			// Non-header reset signature terminates any active boot-header coalesce group.
-			clear(groupSeen)
-			lastBootGroupTime = time.Time{}
 		}
 
-		rep.EventCount++
-		if !entry.Timestamp.IsZero() {
-			if rep.FirstSeen.IsZero() || entry.Timestamp.Before(rep.FirstSeen) {
-				rep.FirstSeen = entry.Timestamp
-			}
-			if entry.Timestamp.After(rep.LastSeen) {
-				rep.LastSeen = entry.Timestamp
-			}
+		// Crash-marker check (all retained entries).
+		if strings.Contains(lower, "guru meditation error") {
+			addCrash("guru_meditation", entry.Seq)
+		}
+		if strings.Contains(lower, "backtrace:") {
+			addCrash("backtrace", entry.Seq)
+		}
+		if strings.Contains(lower, "abort() was called") || strings.Contains(lower, "panic handler") {
+			addCrash("panic", entry.Seq)
+		}
+		if strings.Contains(lower, "exception") && exceptionRegex.MatchString(entry.Text) {
+			addCrash("esp8266_exception", entry.Seq)
+		}
+		if strings.Contains(lower, "task watchdog got triggered") {
+			addCrash("task_wdt", entry.Seq)
+		}
+		if strings.Contains(lower, "interrupt wdt timeout") {
+			addCrash("int_wdt", entry.Seq)
+		}
+		if strings.Contains(lower, "brownout detector was triggered") {
+			addCrash("brownout", entry.Seq)
+		}
+		if strings.Contains(lower, "stack smashing protect failure") {
+			addCrash("stack_canary", entry.Seq)
+		}
+		if strings.Contains(lower, "corrupt heap") {
+			addCrash("heap_corrupt", entry.Seq)
 		}
 	}
 
-	rep.Signatures = sigOrder
-	if rep.EventCount >= cfg.BootLoopThreshold {
-		rep.Detected = true
-		rep.Summary = fmt.Sprintf("detected %d reset/boot events within %s (%s)", rep.EventCount, cfg.BootLoopWindow, strings.Join(sigOrder, ", "))
+	bootRep.Signatures = sigOrder
+	if bootRep.EventCount >= cfg.BootLoopThreshold {
+		bootRep.Detected = true
+		bootRep.Summary = fmt.Sprintf("detected %d reset/boot events within %s (%s)", bootRep.EventCount, cfg.BootLoopWindow, strings.Join(sigOrder, ", "))
 	}
-	return rep
+	if crashRep.Detected {
+		crashRep.Recommendation = "Run crash_decode using this port's buffered serial log (or raw crash_log) and a fresh .elf artifact."
+	}
+	return bootRep, crashRep
 }
 
 func analyzeWrongBaud(cfg HeuristicsConfig, input AnalysisInput) WrongBaudReport {
@@ -259,7 +324,10 @@ func analyzeWrongBaud(cfg HeuristicsConfig, input AnalysisInput) WrongBaudReport
 		}
 	}
 
-	cleaned := ansiCSIRegex.ReplaceAll(raw, nil)
+	cleaned := raw
+	if bytes.IndexByte(raw, 0x1b) >= 0 {
+		cleaned = ansiCSIRegex.ReplaceAll(raw, nil)
+	}
 	sample := 0
 	bad := 0
 
@@ -351,56 +419,6 @@ func analyzeSilence(cfg HeuristicsConfig, input AnalysisInput) SilenceReport {
 			"Confirm the USB cable supports data and check TX/RX wiring if using an external USB-UART bridge.",
 			"For ESP32-S3/C3/C6 native USB, verify the CDC-on-boot board option is enabled and rebuild/reflash.",
 		}
-	}
-	return rep
-}
-
-func analyzeCrashMarkers(entries []LogEntry) CrashMarkerReport {
-	var rep CrashMarkerReport
-	seen := make(map[string]struct{})
-	add := func(name string, seq uint64) {
-		if _, exists := seen[name]; !exists {
-			seen[name] = struct{}{}
-			rep.Markers = append(rep.Markers, name)
-		}
-		if seq > rep.LatestSeq {
-			rep.LatestSeq = seq
-		}
-		rep.Detected = true
-	}
-
-	for _, entry := range entries {
-		lower := strings.ToLower(entry.Text)
-		if strings.Contains(lower, "guru meditation error") {
-			add("guru_meditation", entry.Seq)
-		}
-		if strings.Contains(lower, "backtrace:") {
-			add("backtrace", entry.Seq)
-		}
-		if strings.Contains(lower, "abort() was called") || strings.Contains(lower, "panic handler") {
-			add("panic", entry.Seq)
-		}
-		if exceptionRegex.MatchString(entry.Text) {
-			add("esp8266_exception", entry.Seq)
-		}
-		if strings.Contains(lower, "task watchdog got triggered") {
-			add("task_wdt", entry.Seq)
-		}
-		if strings.Contains(lower, "interrupt wdt timeout") {
-			add("int_wdt", entry.Seq)
-		}
-		if strings.Contains(lower, "brownout detector was triggered") {
-			add("brownout", entry.Seq)
-		}
-		if strings.Contains(lower, "stack smashing protect failure") {
-			add("stack_canary", entry.Seq)
-		}
-		if strings.Contains(lower, "corrupt heap") {
-			add("heap_corrupt", entry.Seq)
-		}
-	}
-	if rep.Detected {
-		rep.Recommendation = "Run crash_decode using this port's buffered serial log (or raw crash_log) and a fresh .elf artifact."
 	}
 	return rep
 }
