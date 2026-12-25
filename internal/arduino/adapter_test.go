@@ -2,6 +2,7 @@ package arduino_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -107,8 +108,8 @@ func TestCLIAdapter_ConfigDumpAndLegacyV0Detection(t *testing.T) {
 	if cfg.UserDir != `C:\Users\dev\Documents\Arduino` {
 		t.Fatalf("UserDir = %q", cfg.UserDir)
 	}
-	if !reflect.DeepEqual(fr.calls[0].Args, []string{"config", "dump", "--json"}) {
-		t.Fatalf("unexpected args: %v", fr.calls[0].Args)
+	if len(fr.calls) != 1 || !reflect.DeepEqual(fr.calls[0].Args, []string{"config", "dump", "--json"}) {
+		t.Fatalf("expected exactly 1 config dump call, got: %+v", fr.calls)
 	}
 
 	v0 := readFixture(t, "config_dump_v0.json")
@@ -123,6 +124,145 @@ func TestCLIAdapter_ConfigDumpAndLegacyV0Detection(t *testing.T) {
 	if !strings.Contains(docErr.Hint, "1.0") {
 		t.Fatalf("expected upgrade hint mentioning 1.0, got %q", docErr.Hint)
 	}
+}
+
+func TestCLIAdapter_ConfigDumpFallbackToConfigGet(t *testing.T) {
+	t.Run("empty config object falls back to config get directories", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
+			if reflect.DeepEqual(spec.Args, []string{"config", "dump", "--json"}) {
+				return execx.CommandResult{Stdout: []byte(`{"config": {}}`), ExitCode: 0}, nil
+			}
+			if reflect.DeepEqual(spec.Args, []string{"config", "get", "directories", "--json"}) {
+				return execx.CommandResult{
+					Stdout:   []byte(`{"data":"C:\\Users\\dev\\AppData\\Local\\Arduino15","downloads":"","user":"C:\\Users\\dev\\Documents\\Arduino"}`),
+					ExitCode: 0,
+				}, nil
+			}
+			t.Fatalf("unexpected command args: %v", spec.Args)
+			return execx.CommandResult{}, nil
+		})
+
+		cfg, err := adapter.ConfigDump(context.Background())
+		if err != nil {
+			t.Fatalf("ConfigDump failed: %v", err)
+		}
+		if cfg.DataDir != `C:\Users\dev\AppData\Local\Arduino15` {
+			t.Fatalf("DataDir = %q, want %q", cfg.DataDir, `C:\Users\dev\AppData\Local\Arduino15`)
+		}
+		if cfg.UserDir != `C:\Users\dev\Documents\Arduino` {
+			t.Fatalf("UserDir = %q, want %q", cfg.UserDir, `C:\Users\dev\Documents\Arduino`)
+		}
+		if len(fr.calls) != 2 {
+			t.Fatalf("expected 2 runner calls, got %d: %+v", len(fr.calls), fr.calls)
+		}
+		if !reflect.DeepEqual(fr.calls[1].Args, []string{"config", "get", "directories", "--json"}) {
+			t.Fatalf("unexpected second call args: %v", fr.calls[1].Args)
+		}
+	})
+
+	t.Run("partial config dump preserves non-empty fields while filling empty ones", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
+			if reflect.DeepEqual(spec.Args, []string{"config", "dump", "--json"}) {
+				return execx.CommandResult{
+					Stdout:   []byte(`{"config":{"directories":{"downloads":"C:\\custom\\downloads"}}}`),
+					ExitCode: 0,
+				}, nil
+			}
+			if reflect.DeepEqual(spec.Args, []string{"config", "get", "directories", "--json"}) {
+				return execx.CommandResult{
+					Stdout:   []byte(`{"data":"C:\\Users\\dev\\AppData\\Local\\Arduino15","downloads":"C:\\default\\downloads","user":"C:\\Users\\dev\\Documents\\Arduino"}`),
+					ExitCode: 0,
+				}, nil
+			}
+			t.Fatalf("unexpected command args: %v", spec.Args)
+			return execx.CommandResult{}, nil
+		})
+
+		cfg, err := adapter.ConfigDump(context.Background())
+		if err != nil {
+			t.Fatalf("ConfigDump failed: %v", err)
+		}
+		if cfg.DataDir != `C:\Users\dev\AppData\Local\Arduino15` {
+			t.Fatalf("DataDir = %q, want %q", cfg.DataDir, `C:\Users\dev\AppData\Local\Arduino15`)
+		}
+		if cfg.DownloadsDir != `C:\custom\downloads` {
+			t.Fatalf("DownloadsDir = %q, want explicit dump value %q", cfg.DownloadsDir, `C:\custom\downloads`)
+		}
+		if cfg.UserDir != `C:\Users\dev\Documents\Arduino` {
+			t.Fatalf("UserDir = %q, want %q", cfg.UserDir, `C:\Users\dev\Documents\Arduino`)
+		}
+	})
+
+	t.Run("truncated stdout on config get directories returns ErrOutputTruncated", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
+			if reflect.DeepEqual(spec.Args, []string{"config", "dump", "--json"}) {
+				return execx.CommandResult{Stdout: []byte(`{"config":{}}`), ExitCode: 0}, nil
+			}
+			return execx.CommandResult{
+				Stdout:          []byte(`{"data":"C:\\Users\\dev`),
+				StdoutTruncated: true,
+				ExitCode:        0,
+			}, nil
+		})
+
+		if _, err := adapter.ConfigDump(context.Background()); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("truncated config get error = %v, want ErrOutputTruncated", err)
+		}
+	})
+
+	t.Run("corrupt JSON with exit code 0 on config get directories returns ErrParseJSON", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
+			if reflect.DeepEqual(spec.Args, []string{"config", "dump", "--json"}) {
+				return execx.CommandResult{Stdout: []byte(`{"config":{}}`), ExitCode: 0}, nil
+			}
+			return execx.CommandResult{
+				Stdout:   []byte(`{not-valid-json`),
+				ExitCode: 0,
+			}, nil
+		})
+
+		if _, err := adapter.ConfigDump(context.Background()); !domain.IsCode(err, domain.ErrParseJSON) {
+			t.Fatalf("corrupt config get JSON error = %v, want ErrParseJSON", err)
+		}
+	})
+
+	t.Run("non-zero exit code on config get directories degrades gracefully", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
+			if reflect.DeepEqual(spec.Args, []string{"config", "dump", "--json"}) {
+				return execx.CommandResult{
+					Stdout:   []byte(`{"config":{"directories":{"downloads":"C:\\custom\\downloads"}}}`),
+					ExitCode: 0,
+				}, nil
+			}
+			return execx.CommandResult{
+				Stderr:   []byte(`Error: unknown command "get" for "arduino-cli config"`),
+				ExitCode: 1,
+			}, nil
+		})
+
+		cfg, err := adapter.ConfigDump(context.Background())
+		if err != nil {
+			t.Fatalf("ConfigDump failed on non-zero config get exit: %v", err)
+		}
+		if cfg.DataDir != "" || cfg.UserDir != "" || cfg.DownloadsDir != `C:\custom\downloads` {
+			t.Fatalf("unexpected degraded ConfigDumpResult: %+v", cfg)
+		}
+	})
+
+	t.Run("runner error on config get directories propagates", func(t *testing.T) {
+		wantErr := domain.NewError(domain.ErrTimeout, "arduino-cli config get timed out", "Retry the command.")
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
+			if reflect.DeepEqual(spec.Args, []string{"config", "dump", "--json"}) {
+				return execx.CommandResult{Stdout: []byte(`{"config":{}}`), ExitCode: 0}, nil
+			}
+			return execx.CommandResult{}, wantErr
+		})
+
+		_, err := adapter.ConfigDump(context.Background())
+		if !errors.Is(err, wantErr) || !domain.IsCode(err, domain.ErrTimeout) {
+			t.Fatalf("runner error = %v, want %v (ErrTimeout)", err, wantErr)
+		}
+	})
 }
 
 func TestCLIAdapter_BoardListAndLegacyV0Detection(t *testing.T) {
