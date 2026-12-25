@@ -19,7 +19,7 @@ import (
 const (
 	serverName      = "arduino-mcp"
 	serverTitle     = "Arduino MCP"
-	defaultVersion  = "0.1.0"
+	defaultVersion  = "1.0.0"
 	shutdownTimeout = 5 * time.Second
 )
 

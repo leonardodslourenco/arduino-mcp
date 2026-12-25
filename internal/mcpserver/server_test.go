@@ -441,3 +441,43 @@ func TestServer_ToolPanicRecovery(t *testing.T) {
 		t.Fatalf("expected panic logged to stderr logger, got %q", logBuf.String())
 	}
 }
+
+func TestServer_DefaultVersion(t *testing.T) {
+	srv, err := New(&fakeService{}, Options{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- srv.Run(ctx, &mcp.IOTransport{Reader: c2sR, Writer: s2cW})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "version-test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: s2cR, Writer: c2sW}, nil)
+	if err != nil {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+		t.Fatalf("client.Connect() error = %v", err)
+	}
+	initRes := session.InitializeResult()
+	if initRes == nil || initRes.ServerInfo == nil {
+		t.Fatalf("InitializeResult().ServerInfo = nil, want version %q", "1.0.0")
+	}
+	if initRes.ServerInfo.Version != "1.0.0" {
+		t.Errorf("ServerInfo.Version = %q, want %q", initRes.ServerInfo.Version, "1.0.0")
+	}
+
+	_ = session.Close()
+	_ = c2sW.Close()
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down cleanly")
+	}
+}
