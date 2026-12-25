@@ -129,7 +129,8 @@ func (a *CLIAdapter) Version(ctx context.Context) (*VersionInfo, error) {
 	}, nil
 }
 
-// ConfigDump queries `arduino-cli config dump --json` and parses v1 `config.directories`.
+// ConfigDump queries `arduino-cli config dump --json` and parses v1 `config.directories`,
+// falling back to `arduino-cli config get directories --json` when default installs omit `data`.
 func (a *CLIAdapter) ConfigDump(ctx context.Context) (*ConfigDumpResult, error) {
 	if err := a.ensureReady(false); err != nil {
 		return nil, err
@@ -181,12 +182,13 @@ func (a *CLIAdapter) ConfigDump(ctx context.Context) (*ConfigDumpResult, error) 
 		)
 	}
 
+	type configDirectories struct {
+		Data      string `json:"data"`
+		Downloads string `json:"downloads"`
+		User      string `json:"user"`
+	}
 	var cfg struct {
-		Directories struct {
-			Data      string `json:"data"`
-			Downloads string `json:"downloads"`
-			User      string `json:"user"`
-		} `json:"directories"`
+		Directories configDirectories `json:"directories"`
 	}
 	if err := json.Unmarshal(configRaw, &cfg); err != nil {
 		return nil, domain.WrapError(
@@ -196,11 +198,51 @@ func (a *CLIAdapter) ConfigDump(ctx context.Context) (*ConfigDumpResult, error) 
 			err,
 		)
 	}
-	return &ConfigDumpResult{
+	result := &ConfigDumpResult{
 		DataDir:      cfg.Directories.Data,
 		DownloadsDir: cfg.Directories.Downloads,
 		UserDir:      cfg.Directories.User,
-	}, nil
+	}
+	if strings.TrimSpace(result.DataDir) != "" {
+		return result, nil
+	}
+
+	getRes, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           []string{"config", "get", "directories", "--json"},
+		Timeout:        defaultMetadataTimeout,
+		MaxStdoutBytes: defaultMetadataCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(getRes, "arduino-cli config get directories"); err != nil {
+		return nil, err
+	}
+	if getRes.ExitCode != 0 {
+		return result, nil
+	}
+
+	var dirs configDirectories
+	if err := json.Unmarshal(getRes.Stdout, &dirs); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli config get directories JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			err,
+		)
+	}
+	if strings.TrimSpace(result.DataDir) == "" {
+		result.DataDir = dirs.Data
+	}
+	if strings.TrimSpace(result.DownloadsDir) == "" {
+		result.DownloadsDir = dirs.Downloads
+	}
+	if strings.TrimSpace(result.UserDir) == "" {
+		result.UserDir = dirs.User
+	}
+	return result, nil
 }
 
 // BoardList queries `arduino-cli board list --json` and parses v1 `detected_ports`.
