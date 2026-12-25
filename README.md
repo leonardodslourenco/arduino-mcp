@@ -131,7 +131,7 @@ agy plugin validate --strict ./plugins/arduino-mcp
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"demo-client","version":"1.0.0"}}}
 
 // <- stdout
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"logging":{},"tools":{"listChanged":true}},"protocolVersion":"2025-03-26","serverInfo":{"name":"arduino-mcp","title":"Arduino MCP","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"logging":{},"tools":{"listChanged":true}},"protocolVersion":"2025-03-26","serverInfo":{"name":"arduino-mcp","title":"Arduino MCP","version":"1.0.0"}}}
 
 // -> stdin (tools/call: serial_diagnose with invalid port)
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"serial_diagnose","arguments":{"port":"INVALID"}}}
@@ -140,7 +140,7 @@ agy plugin validate --strict ./plugins/arduino-mcp
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"code\":\"VALIDATION_ERROR\",\"message\":\"invalid Windows serial port \\\"INVALID\\\"\",\"hint\":\"Windows serial ports must match COM1..COM999 or \\\\\\\\.\\\\COM1..\\\\\\\\.\\\\COM999.\"}"}],"isError":true}}
 
 // <- stderr (isolated structured slog JSON)
-{"time":"2026-12-23T20:33:40.6207822Z","level":"INFO","msg":"starting arduino-mcp stdio server","version":"0.1.0","workspace":"C:\\workspace\\arduino-mcp","cli_binary":"arduino-cli","extra_build_roots":0}
+{"time":"2026-12-23T20:33:40.6207822Z","level":"INFO","msg":"starting arduino-mcp stdio server","version":"1.0.0","workspace":"C:\\workspace\\arduino-mcp","cli_binary":"arduino-cli","extra_build_roots":0}
 ```
 
 ---
