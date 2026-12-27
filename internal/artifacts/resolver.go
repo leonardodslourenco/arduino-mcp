@@ -1070,6 +1070,12 @@ func writeManifestAtomic(buildAbs, manifestPath string, manifest *BuildManifest)
 	return nil
 }
 
+// ReadManifest safely reads and validates .arduino-mcp-manifest.json from buildAbs
+// using root-confined open semantics and bounded reads.
+func ReadManifest(buildAbs string) (*BuildManifest, bool, error) {
+	return readManifest(buildAbs)
+}
+
 func readManifest(buildAbs string) (*BuildManifest, bool, error) {
 	manifestPath := filepath.Join(buildAbs, ManifestFilename)
 	root, err := os.OpenRoot(buildAbs)

@@ -18,6 +18,8 @@ const (
 	ErrOutputTruncated   ErrorCode = "OUTPUT_TRUNCATED"
 	ErrParseJSON         ErrorCode = "PARSE_JSON_ERROR"
 	ErrCompileFailed     ErrorCode = "COMPILE_FAILED"
+	ErrCoreNotInstalled  ErrorCode = "CORE_NOT_INSTALLED"
+	ErrLibraryMissing    ErrorCode = "LIBRARY_MISSING"
 	ErrUploadFailed      ErrorCode = "UPLOAD_FAILED"
 	ErrELFNotFound       ErrorCode = "ELF_NOT_FOUND"
 	ErrStaleELF          ErrorCode = "STALE_ELF"

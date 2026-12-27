@@ -836,3 +836,138 @@ func TestCLIAdapter_CoreList(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIAdapter_CompileTypedErrorClassification(t *testing.T) {
+	t.Run("core not installed from JSON error with captured core ID", func(t *testing.T) {
+		adapter, _, _, sketchDir := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{
+				ExitCode: 1,
+				Stdout:   []byte(`{"success":false,"error":"Error resolving FQBN: platform 'esp32:esp32' not found"}`),
+			}, nil
+		})
+		_, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+			SketchDir: sketchDir,
+			FQBN:      "esp32:esp32:esp32s3",
+		})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrCoreNotInstalled {
+			t.Fatalf("err = %v, want %s", err, domain.ErrCoreNotInstalled)
+		}
+		if docErr.Details["missing_core"] != "esp32:esp32" {
+			t.Fatalf("missing_core = %v, want esp32:esp32", docErr.Details["missing_core"])
+		}
+		if !strings.Contains(docErr.Hint, "arduino-cli core update-index && arduino-cli core install esp32:esp32") {
+			t.Fatalf("unexpected hint: %q", docErr.Hint)
+		}
+	})
+
+	t.Run("core not installed from non-JSON stderr deriving core ID from FQBN", func(t *testing.T) {
+		adapter, _, _, sketchDir := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{
+				ExitCode: 1,
+				Stdout:   []byte("not json"),
+				Stderr:   []byte("Platform not installed"),
+			}, nil
+		})
+		_, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+			SketchDir: sketchDir,
+			FQBN:      "arduino:avr:uno",
+		})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrCoreNotInstalled {
+			t.Fatalf("err = %v, want %s", err, domain.ErrCoreNotInstalled)
+		}
+		if docErr.Details["missing_core"] != "arduino:avr" {
+			t.Fatalf("missing_core = %v, want arduino:avr", docErr.Details["missing_core"])
+		}
+		if !strings.Contains(docErr.Hint, "arduino-cli core install arduino:avr") {
+			t.Fatalf("unexpected hint: %q", docErr.Hint)
+		}
+	})
+
+	t.Run("library missing from GCC fatal error in JSON compiler_err", func(t *testing.T) {
+		adapter, _, _, sketchDir := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{
+				ExitCode: 1,
+				Stdout:   []byte(`{"success":false,"error":"exit status 1","compiler_err":"sketch.ino:1:10: fatal error: drivers/Adafruit_SSD1306.h: No such file or directory\ncompilation terminated."}`),
+			}, nil
+		})
+		_, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+			SketchDir: sketchDir,
+			FQBN:      "esp32:esp32:esp32",
+		})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrLibraryMissing {
+			t.Fatalf("err = %v, want %s", err, domain.ErrLibraryMissing)
+		}
+		if docErr.Details["missing_header"] != "drivers/Adafruit_SSD1306.h" {
+			t.Fatalf("missing_header = %v, want drivers/Adafruit_SSD1306.h", docErr.Details["missing_header"])
+		}
+		if !strings.Contains(docErr.Hint, "arduino-cli lib search Adafruit_SSD1306") {
+			t.Fatalf("unexpected hint: %q", docErr.Hint)
+		}
+		if !strings.Contains(docErr.Hint, `Header "drivers/Adafruit_SSD1306.h" was not found.`) {
+			t.Fatalf("unexpected hint: %q", docErr.Hint)
+		}
+	})
+
+	t.Run("library missing from Clang file not found in non-JSON stderr", func(t *testing.T) {
+		adapter, _, _, sketchDir := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{
+				ExitCode: 1,
+				Stdout:   []byte("plain output"),
+				Stderr:   []byte(`main.cpp:3:10: error: 'sub\ArduinoJson.hpp' file not found`),
+			}, nil
+		})
+		_, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+			SketchDir: sketchDir,
+			FQBN:      "esp32:esp32:esp32",
+		})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrLibraryMissing {
+			t.Fatalf("err = %v, want %s", err, domain.ErrLibraryMissing)
+		}
+		if docErr.Details["missing_header"] != `sub\ArduinoJson.hpp` {
+			t.Fatalf("missing_header = %v, want sub\\ArduinoJson.hpp", docErr.Details["missing_header"])
+		}
+		if !strings.Contains(docErr.Hint, "arduino-cli lib search ArduinoJson") {
+			t.Fatalf("unexpected hint: %q", docErr.Hint)
+		}
+	})
+
+	t.Run("core not installed takes precedence over library missing", func(t *testing.T) {
+		adapter, _, _, sketchDir := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{
+				ExitCode: 1,
+				Stdout:   []byte(`{"success":false,"error":"platform esp8266:esp8266 is not installed","compiler_err":"fatal error: Foo.h: No such file or directory"}`),
+			}, nil
+		})
+		_, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+			SketchDir: sketchDir,
+			FQBN:      "esp8266:esp8266:nodemcuv2",
+		})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrCoreNotInstalled {
+			t.Fatalf("err = %v, want %s", err, domain.ErrCoreNotInstalled)
+		}
+		if docErr.Details["missing_core"] != "esp8266:esp8266" {
+			t.Fatalf("missing_core = %v, want esp8266:esp8266", docErr.Details["missing_core"])
+		}
+	})
+
+	t.Run("generic compile error falls back to ErrCompileFailed", func(t *testing.T) {
+		adapter, _, _, sketchDir := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{
+				ExitCode: 1,
+				Stdout:   []byte(`{"success":false,"error":"exit status 1","compiler_err":"error: expected ';' before '}' token"}`),
+			}, nil
+		})
+		_, err := adapter.Compile(context.Background(), arduino.CompileRequest{
+			SketchDir: sketchDir,
+			FQBN:      "esp32:esp32:esp32",
+		})
+		if !domain.IsCode(err, domain.ErrCompileFailed) {
+			t.Fatalf("err = %v, want %s", err, domain.ErrCompileFailed)
+		}
+	})
+}

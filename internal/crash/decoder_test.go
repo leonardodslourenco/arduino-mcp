@@ -190,6 +190,36 @@ func TestAddr2LineDecoder_ZeroAddressShortCircuit(t *testing.T) {
 	}
 }
 
+func TestAddr2LineDecoder_ParseOnlyWithoutSketchOrArtifactPaths(t *testing.T) {
+	raw := loadCrashFixture(t, "esp32_xtensa_load_prohibited.txt")
+	art := &fakeArtifactResolver{}
+	tc := &fakeToolchainResolver{}
+	runner := &fakeRunner{}
+
+	dec := NewAddr2LineDecoder(art, tc, runner)
+	res, err := dec.Decode(context.Background(), DecodeRequest{
+		CrashLog: raw,
+	})
+	if err != nil {
+		t.Fatalf("Decode() error = %v", err)
+	}
+	if res.Symbolicated {
+		t.Fatalf("Symbolicated = true, want false")
+	}
+	if res.Hint == "" {
+		t.Fatalf("expected non-empty Hint in parse-only mode")
+	}
+	if res.Crash.Type != CrashTypeGuruMeditation {
+		t.Fatalf("Crash.Type = %q, want %q", res.Crash.Type, CrashTypeGuruMeditation)
+	}
+	if len(res.Crash.Registers) == 0 || len(res.Crash.Addresses) == 0 {
+		t.Fatalf("expected parsed registers and addresses, got regs=%d addrs=%d", len(res.Crash.Registers), len(res.Crash.Addresses))
+	}
+	if art.called || tc.called || runner.called {
+		t.Fatalf("parse-only short-circuit violated: art=%v tc=%v runner=%v", art.called, tc.called, runner.called)
+	}
+}
+
 func TestAddr2LineDecoder_FreshnessGateAndWarnings(t *testing.T) {
 	raw := loadCrashFixture(t, "esp32_xtensa_load_prohibited.txt")
 
@@ -310,19 +340,19 @@ func TestAddr2LineDecoder_ErrorsAndValidation(t *testing.T) {
 
 	// ErrCLINotFound -> ErrToolchainNotFound.
 	runnerMissing := &fakeRunner{err: domain.NewError(domain.ErrCLINotFound, "not found", "")}
-	if _, err := NewAddr2LineDecoder(freshArt, okTC, runnerMissing).Decode(context.Background(), DecodeRequest{CrashLog: raw}); !domain.IsCode(err, domain.ErrToolchainNotFound) {
+	if _, err := NewAddr2LineDecoder(freshArt, okTC, runnerMissing).Decode(context.Background(), DecodeRequest{CrashLog: raw, SketchDir: "sketch"}); !domain.IsCode(err, domain.ErrToolchainNotFound) {
 		t.Fatalf("cli not found err = %v, want ErrToolchainNotFound", err)
 	}
 
 	// StdoutTruncated -> ErrOutputTruncated.
 	runnerTrunc := &fakeRunner{res: execx.CommandResult{StdoutTruncated: true}}
-	if _, err := NewAddr2LineDecoder(freshArt, okTC, runnerTrunc).Decode(context.Background(), DecodeRequest{CrashLog: raw}); !domain.IsCode(err, domain.ErrOutputTruncated) {
+	if _, err := NewAddr2LineDecoder(freshArt, okTC, runnerTrunc).Decode(context.Background(), DecodeRequest{CrashLog: raw, SketchDir: "sketch"}); !domain.IsCode(err, domain.ErrOutputTruncated) {
 		t.Fatalf("truncated err = %v, want ErrOutputTruncated", err)
 	}
 
 	// Non-zero exit -> ErrInternal with details.
 	runnerFail := &fakeRunner{res: execx.CommandResult{ExitCode: 2, Stderr: []byte("bad elf")}}
-	_, err := NewAddr2LineDecoder(freshArt, okTC, runnerFail).Decode(context.Background(), DecodeRequest{CrashLog: raw, Timeout: 5 * time.Second})
+	_, err := NewAddr2LineDecoder(freshArt, okTC, runnerFail).Decode(context.Background(), DecodeRequest{CrashLog: raw, SketchDir: "sketch", Timeout: 5 * time.Second})
 	docErr, ok := domain.AsDoctorError(err)
 	if !ok || docErr.Code != domain.ErrInternal {
 		t.Fatalf("nonzero exit err = %v, want ErrInternal", err)
@@ -333,7 +363,7 @@ func TestAddr2LineDecoder_ErrorsAndValidation(t *testing.T) {
 
 	// Timeout propagated as-is.
 	runnerTimeout := &fakeRunner{err: domain.NewError(domain.ErrTimeout, "timed out", "")}
-	if _, err := NewAddr2LineDecoder(freshArt, okTC, runnerTimeout).Decode(context.Background(), DecodeRequest{CrashLog: raw}); !domain.IsCode(err, domain.ErrTimeout) {
+	if _, err := NewAddr2LineDecoder(freshArt, okTC, runnerTimeout).Decode(context.Background(), DecodeRequest{CrashLog: raw, SketchDir: "sketch"}); !domain.IsCode(err, domain.ErrTimeout) {
 		t.Fatalf("timeout err = %v, want ErrTimeout", err)
 	}
 }
