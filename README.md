@@ -6,19 +6,21 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-blue)](#quick-start)
 [![M8ven Score](https://m8ven.ai/badge/mcp/leonardodslourenco-arduino-mcp-x92n82?v=352deb5876372b731440fbf24935d86d)](https://m8ven.ai/mcp/leonardodslourenco-arduino-mcp-x92n82?s=readme)
 
-A lightweight, pure-Go (`CGO_ENABLED=0`) **Model Context Protocol (MCP) stdio server**, embedded diagnostics engine, and **Antigravity plugin** for `arduino-cli` v1 (Arduino AVR, ESP32 Xtensa/RISC-V, and ESP8266).
+A lightweight, pure-Go (`CGO_ENABLED=0`) **Model Context Protocol (MCP) stdio server**, terminal diagnostics CLI, and **Antigravity plugin** for `arduino-cli` v1 (Arduino AVR, ESP32 Xtensa/RISC-V, and ESP8266).
 
-Ships as a single native binary (~13 MiB) with zero shell interpolation, workspace path confinement, cryptographic `.elf` freshness verification, exclusive serial port ownership, crash backtrace symbolication, and Flash/RAM delta tracking.
+Ships as a single native binary (**~9.3 MiB** stripped on `windows/amd64`) with zero shell interpolation, multi-root workspace confinement, automatic `arduino-cli` discovery, transparent `fqbn`/`port` inference, exclusive bidirectional serial ownership, crash backtrace symbolication (plus parse-only fallback), and Flash/RAM delta tracking.
 
 ---
 
 ## Why `arduino-mcp`?
 
-- **Safe `arduino-cli` v1 Automation:** Direct `exec.CommandContext` argv execution (no `cmd /c` or `sh -c`), strict FQBN/port/hex allowlists, `--clean` data-loss guards, and workspace confinement.
-- **Freshness-Gated ESP32 / ESP8266 Crash Decoding:** Parses Xtensa Guru Meditation backtraces, RISC-V stack dumps (`ESP32-C3`/`C6`/`H2`/`P4`), ESP8266 `Exception (0..29)` dumps, watchdog/brownout banners, and truncated logs; discovers `addr2line` under `Arduino15/packages/` and refuses stale `.elf` binaries unless explicitly overridden (`allow_stale_elf: true`).
-- **Exclusive Serial Port Ownership FSM:** Enforces `closed -> monitoring -> releasing -> uploading -> monitoring` per normalized port key, preventing Windows `WinError 5` / `Access is denied` upload conflicts, supporting USB-CDC port re-enumeration, and buffering output in a memory-bounded O(1) circular ring buffer.
+- **Safe `arduino-cli` v1 Automation & Typed Diagnostics:** Direct `exec.CommandContext` argv execution (no `cmd /c` or `sh -c`), strict FQBN/port/hex allowlists, per-`build_path` compile serialization, `--clean` data-loss guards, and typed compile failures (`CORE_NOT_INSTALLED`, `LIBRARY_MISSING`) with copy-paste `arduino-cli` install/search hints.
+- **Zero-Friction Smart Workflows:** Automatically infers omitted `fqbn` (`sketch.yaml` → `.arduino-mcp-manifest.json` → unique `board_list` board) and `port` (unique active monitor session → unique `board_list` port) with structured candidate lists when ambiguous; supports one-shot `sketch_upload` (`compile_first: true` + `wait_boot_ms` boot-log capture).
+- **Bidirectional Exclusive Serial Ownership FSM:** Enforces `closed -> monitoring -> releasing -> uploading -> monitoring` per normalized port key, preventing Windows `WinError 5` / `Access is denied` upload conflicts, supporting USB-CDC port re-enumeration, bounded TX writes (`write`), DTR/RTS modem resets (`esp32` | `dtr` | `rts`), long-poll reads (`wait_ms` + `until_pattern`), and a memory-bounded O(1) circular ring buffer.
 - **Automated Serial Heuristics:** Detects boot loops, wrong baud rates (4 KiB raw-byte bad-byte ratio window), serial silence, and crash markers directly from live buffered serial traffic.
-- **Flash & RAM Memory Reporting:** Parses structured `executable_sections_size` (with `compiler_out` fallback), classifies Flash/RAM accurately (including `.rodata` in Flash), evaluates configurable warn/critical thresholds, and computes build-to-build deltas.
+- **ESP32 / ESP8266 Crash Decoding (Symbolicated & Parse-Only):** Parses Xtensa Guru Meditation backtraces, RISC-V stack dumps (`ESP32-C3`/`C6`/`H2`/`P4`), ESP8266 `Exception (0..29)` dumps, watchdog/brownout banners, and truncated logs. When `sketch_path` is provided, discovers `addr2line` under `Arduino15/packages/` and refuses stale `.elf` binaries unless overridden (`allow_stale_elf: true`); when `sketch_path` is omitted, returns an instant parse-only breakdown (`symbolicated: false`) with an actionable hint.
+- **Multi-Root Workspace Confinement:** Accepts one or more roots via repeatable `--workspace` flags, OS path-list `ARDUINO_MCP_WORKSPACE`, or optional async coalesced MCP `roots/list` sync (with strict RFC 8089 local `file://` validation).
+- **Flash/RAM Reporting, Compact Output & Metadata Cache:** Parses structured `executable_sections_size` (with `compiler_out` fallback), tracks build-to-build deltas and warn/critical thresholds, returns compact compile summaries by default (`verbose: true` opt-in), and TTL-caches `version` / `config dump` / `core list` for 30s (`refresh: true` to bypass).
 
 ---
 
@@ -33,9 +35,12 @@ Running `arduino-mcp` with no arguments (or `arduino-mcp serve`) starts the MCP 
 arduino-mcp --version
 arduino-mcp --help
 
-# Diagnose local arduino-cli, cores, boards, and addr2line toolchains directly
+# Run the MCP stdio server with pinned workspace root(s)
+arduino-mcp serve --workspace /path/to/sketches --workspace /path/to/shared-libs
+
+# Diagnose local arduino-cli, workspace(s), cores, boards, and addr2line toolchains
 arduino-mcp doctor
-arduino-mcp doctor --json
+arduino-mcp doctor --json --workspace /path/to/sketches
 
 # Generate ready-to-paste MCP client config (dry-run by default)
 arduino-mcp init --client antigravity
@@ -43,12 +48,19 @@ arduino-mcp init --client claude --workspace /path/to/sketches
 arduino-mcp init --client cursor --write   # atomically merges without altering sibling servers
 ```
 
-When `ARDUINO_MCP_CLI_PATH` is unset, `arduino-mcp` safely auto-discovers `arduino-cli` in order: **`PATH` → bundled Arduino IDE 2 → user bin dirs (`~/go/bin`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`)**, rejecting shell/script shims.
+When `ARDUINO_MCP_CLI_PATH` is unset, `arduino-mcp` safely auto-discovers `arduino-cli` in strict order, rejecting shell/script shims:
+
+1. **`PATH`**
+2. **Bundled Arduino IDE 2** install directories
+3. **Standard user bin directories:**
+   - **Windows:** `%USERPROFILE%\go\bin\arduino-cli.exe` → `%LOCALAPPDATA%\Arduino15\arduino-cli.exe`
+   - **macOS:** `/opt/homebrew/bin/arduino-cli` → `/usr/local/bin/arduino-cli` → `~/go/bin/arduino-cli` → `~/.local/bin/arduino-cli`
+   - **Linux:** `~/.local/bin/arduino-cli` → `~/go/bin/arduino-cli` → `/usr/local/bin/arduino-cli`
 
 ### Prerequisites
 
 - **Go `1.25+`** (pure Go, `CGO_ENABLED=0` — no C compiler required).
-- **For live hardware workflows (optional):** [`arduino-cli`](https://arduino.github.io/arduino-cli/) `>= 1.0` on `PATH` and matching board cores (`esp32:esp32`, `esp8266:esp8266`, `arduino:avr`, etc.) for compiling, flashing, and `addr2line` symbolication.
+- **For live hardware workflows (optional):** [`arduino-cli`](https://arduino.github.io/arduino-cli/) `>= 1.0` and matching board cores (`esp32:esp32`, `esp8266:esp8266`, `arduino:avr`, etc.) for compiling, flashing, and `addr2line` symbolication.
   > All unit, component, and benchmark tests run 100% deterministically offline without physical hardware or `arduino-cli` installed.
 
 ### Install
@@ -71,31 +83,42 @@ Ensure your Go bin directory (`$(go env GOPATH)/bin` or `%USERPROFILE%\go\bin`) 
 
 ```powershell
 $env:CGO_ENABLED = "0"
-go build -o .\bin\arduino-mcp.exe .\cmd\arduino-mcp
+go build -trimpath -ldflags="-s -w" -o .\bin\arduino-mcp.exe .\cmd\arduino-mcp
 ```
 
 **Linux / macOS:**
 
 ```bash
-CGO_ENABLED=0 go build -o ./bin/arduino-mcp ./cmd/arduino-mcp
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./bin/arduino-mcp ./cmd/arduino-mcp
 ```
 
 ---
 
-## MCP Client Setup
+## MCP Client Setup & Multi-Root Workspaces
 
 `arduino-mcp` communicates over standard **MCP stdio** (`stdout` carries strictly JSON-RPC frames; structured JSON logs go exclusively to `stderr`).
 
+### Workspace Root Precedence
+
+Roots are resolved in strict order:
+
+1. **`--workspace` CLI flag(s)** *(repeatable; pinned — disables MCP `roots/list` override)*
+2. **`ARDUINO_MCP_WORKSPACE` env var** *(OS path-list separated: `;` on Windows, `:` on Unix; pinned)*
+3. **Optional MCP `roots/list` sync** *(unpinned; async coalesced refresh on client-advertised `roots` and `roots/list_changed`)*
+4. **Current working directory (`cwd`)** *(fallback)*
+
+Every root is strictly confined and validated: non-`file://` URIs, remote-host URIs, UNC paths, NUL bytes, symlink/junction escapes, and bare OS filesystem roots (`/` or `C:\`) are rejected. Managed builds are written under the owning root at `<root>/.arduino-mcp/build/<sketch-hash>`.
+
 ### Generic MCP Clients (Claude Desktop, Cursor, Windsurf, etc.)
 
-Add `arduino-mcp` to your client's `mcpServers` configuration:
+Use `arduino-mcp init --client <antigravity|claude|cursor|generic>` to generate (or `--write` to atomically merge) this entry:
 
 ```json
 {
   "mcpServers": {
     "arduino-mcp": {
       "command": "arduino-mcp",
-      "args": [],
+      "args": ["serve"],
       "env": {
         "ARDUINO_MCP_WORKSPACE": "/path/to/your/sketches",
         "ARDUINO_MCP_LOG_LEVEL": "info"
@@ -105,13 +128,13 @@ Add `arduino-mcp` to your client's `mcpServers` configuration:
 }
 ```
 
-> On Windows, escape backslashes in JSON paths (e.g. `"C:\\Users\\you\\sketches"`). If `ARDUINO_MCP_WORKSPACE` is omitted, it defaults to the server's current working directory.
+> On Windows, escape backslashes in JSON paths (e.g. `"C:\\Users\\you\\sketches"`), and separate multiple roots with `;` (`:` on Linux/macOS). Omit `ARDUINO_MCP_WORKSPACE` to allow MCP `roots/list` synchronization or fall back to `cwd`.
 
 ### Antigravity Plugin Bundle
 
 A self-contained Antigravity plugin bundle is included in [`plugins/arduino-mcp/`](plugins/arduino-mcp/):
 
-- [`plugin.json`](plugins/arduino-mcp/plugin.json) — Strict top-level plugin manifest metadata and suggested prompts.
+- [`plugin.json`](plugins/arduino-mcp/plugin.json) — Strict top-level plugin manifest metadata (`1.2.0`) and suggested prompts.
 - [`mcp_config.json`](plugins/arduino-mcp/mcp_config.json) — Stdio server entry launching `arduino-mcp` from `PATH`.
 - [`skills/`](plugins/arduino-mcp/skills/) — `arduino-triage`, `esp-crash-decode`, and `serial-port-recovery`.
 - [`rules/AGENTS.md`](plugins/arduino-mcp/rules/AGENTS.md) — Non-destructive serial, upload coordination, and ELF freshness rules.
@@ -124,38 +147,39 @@ agy plugin validate --strict ./plugins/arduino-mcp
 
 ---
 
-## MCP Tools (10)
+## MCP Tools (12)
 
-Every tool declares explicit MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so MCP clients can distinguish read-only diagnostics from mutating or flashing actions.
+Every tool declares explicit MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so MCP clients can distinguish read-only diagnostics from mutating or flashing actions. All tools run locally (`openWorld: false`).
 
-| Tool | Description |
-| :--- | :--- |
-| `doctor_environment_check` | Checks `arduino-cli` path/discovery source/version, `data_dir`, installed cores (`installed_cores`), workspace confinement, active serial sessions, and `addr2line` toolchains (`found`/`not_installed`/`error`). Results are TTL-cached (30s) with `refresh: true` to bypass cache. |
-| `board_list` | Lists connected boards/ports enriched with live serial monitor ownership state and baud rate. |
-| `sketch_compile` | Compiles a sketch inside the workspace (serialized per `build_path`), records full `.arduino-mcp-manifest.json` on disk, and persists Flash/RAM metrics. Returns a compact summary (`source_count`, omitting `manifest.sources` and `compiler_out` on success) unless `verbose: true`. |
-| `sketch_upload` | Flashes firmware while coordinating exclusive port ownership via `PortCoordinator.WithUploadLock` (`resume_monitor: true` by default, USB-CDC migration aware). |
-| `serial_monitor_start` | Starts exclusive background serial monitoring on a port (`115200` baud default) with a bounded ring buffer. |
-| `serial_monitor_read` | Reads buffered log entries with monotonic cursors (`next_cursor`, `oldest_available`, `cursor_truncated`, `dropped_entries`). |
-| `serial_monitor_stop` | Idempotently stops serial monitoring on a port and deterministically releases its OS handle. |
-| `serial_diagnose` | Runs boot-loop, wrong-baud, serial-silence, and crash-marker heuristics against an atomic port buffer snapshot. |
-| `crash_decode` | Parses and symbolicates ESP32/ESP8266 crash dumps from raw `crash_log` text or a monitored port's latest buffer with ELF freshness checks. |
-| `memory_report` | Returns cached Flash/RAM utilization, threshold status (`ok`/`warn`/`critical`), and deltas vs. previous build — or compiles on demand (`compile: true`). |
+| Tool | Annotations | Description |
+| :--- | :--- | :--- |
+| `doctor_environment_check` | `readOnly`, `idempotent` | Reports `arduino-cli` path/`cli_discovery_source`/version, `data_dir`, `installed_cores`, `workspace_root`/`workspace_roots`/`workspace_source`, active serial sessions, and `addr2line` toolchains (`found`/`not_installed`/`error`). TTL-cached (30s); pass `refresh: true` to bypass. |
+| `board_list` | `readOnly`, `idempotent` | Lists connected boards/ports enriched with live serial monitor ownership state, baud rate, and buffered entry count. |
+| `sketch_compile` | `idempotent` | Compiles a sketch (serialized per `build_path`), records full `.arduino-mcp-manifest.json` on disk, and persists Flash/RAM metrics. `fqbn` is optional (inferred when omitted). Returns a compact summary (`source_count`, omitting `manifest.sources` and `compiler_out` on success) unless `verbose: true`. Classifies `CORE_NOT_INSTALLED` and `LIBRARY_MISSING` with actionable hints. |
+| `sketch_upload` | `destructive` | Flashes firmware while coordinating exclusive port ownership via `WithUploadLock` (`resume_monitor: true` default, USB-CDC re-enumeration aware). Both `fqbn` and `port` are optional (inferred when omitted; never borrows another port's FQBN). Supports one-shot `compile_first: true` and `wait_boot_ms` (`0–5000`) to capture post-upload `boot_logs`. |
+| `serial_monitor_start` | mutating, non-destructive | Starts exclusive background serial monitoring on a port (`115200` baud default) with a bounded ring buffer. `port` is optional (inferred when omitted). |
+| `serial_monitor_read` | `readOnly`, `idempotent` | Reads buffered log entries with monotonic cursors (`next_cursor`, `oldest_available`, `cursor_truncated`, `dropped_entries`). `port` is optional. Supports zero-busy-poll long-polling via `wait_ms` (`0–5000`) and `until_pattern` (RE2 regex `<= 256` bytes), returning explicit `matched: bool`. |
+| `serial_monitor_write` | mutating, non-destructive | Sends bounded TX text (`<= 4,096` wire bytes) with configurable `line_ending` (`lf` default \| `crlf` \| `cr` \| `none`) to an actively monitored port. `port` is optional. Fast-fails with `PORT_BUSY_IN_STATE` if not monitoring. |
+| `serial_monitor_reset` | `destructive` | Pulses DTR/RTS modem control lines (`mode`: `esp32` default \| `dtr` \| `rts`, `pulse_ms`: `10–1000` default `100`) to reset a board on an actively monitored port. `port` is optional. |
+| `serial_monitor_stop` | `idempotent` | Idempotently stops serial monitoring on a port and deterministically releases its OS handle. `port` is optional. |
+| `serial_diagnose` | `readOnly`, `idempotent` | Runs boot-loop, wrong-baud, serial-silence, and crash-marker heuristics against an atomic port buffer snapshot. `port` is optional. |
+| `crash_decode` | `readOnly`, `idempotent` | Decodes ESP32/ESP8266 crash dumps from raw `crash_log` text or a monitored port's latest buffer. With `sketch_path`, runs freshness-gated `addr2line` symbolication; when `sketch_path` is omitted, returns parse-only exception/watchdog/register/address extraction (`symbolicated: false`) with a hint. |
+| `memory_report` | `idempotent` | Returns cached Flash/RAM utilization, threshold status (`ok`/`warn`/`critical`), and deltas vs. previous build — or compiles on demand (`compile: true`, with optional inferred `fqbn`). |
 
-### Example Diagnostic Workflow
+### Example v1.2.0 Workflows
 
-1. Run `doctor_environment_check` and `board_list` to verify `arduino-cli`, detected ports, and toolchains.
-2. Run `sketch_compile` to build into `.arduino-mcp/build/<sketch-hash>`, write the freshness manifest, and check Flash/RAM deltas.
-3. Run `serial_monitor_start` on `COM5` (or `/dev/ttyUSB0`), then `sketch_upload` — `arduino-mcp` releases the COM handle, flashes the board, waits for reset, and resumes monitoring automatically.
-4. Run `serial_diagnose` to catch boot loops, wrong baud rates, or crash banners; if a crash occurred, run `crash_decode` directly against the buffered serial port to obtain symbolicated `function` / `file:line` frames.
+1. **One-shot build, flash & boot verification:** Call `sketch_upload` with `{"sketch_path": "blink", "compile_first": true, "wait_boot_ms": 2000}`. `fqbn` and `port` are inferred automatically when unambiguous, the compile runs before locking the port, the monitor releases/resumes cleanly (even across USB-CDC re-enumeration), and fresh post-upload lines return in `boot_logs` without stale pre-upload output.
+2. **Interactive AT/command debugging:** Start `serial_monitor_start`, send a command via `serial_monitor_write` (`{"data": "AT+GMR", "line_ending": "crlf"}`), wait for the response with `serial_monitor_read` (`{"wait_ms": 3000, "until_pattern": "^OK$"}`), or trigger a clean reboot with `serial_monitor_reset` (`{"mode": "esp32"}`).
+3. **Instant crash triage:** Pass raw serial text to `crash_decode` with no `sketch_path` for instant parse-only diagnostics (`symbolicated: false`), then add `sketch_path` after compiling to symbolicate `function` / `file:line` frames with `addr2line`.
 
-### Stdio JSON-RPC Exchange (Real Binary Capture)
+### Stdio JSON-RPC Exchange (Real Protocol Format)
 
 ```json
 // -> stdin (initialize)
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"demo-client","version":"1.0.0"}}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"demo-client","version":"1.0.0"}}}
 
 // <- stdout
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"logging":{},"tools":{"listChanged":true}},"protocolVersion":"2025-03-26","serverInfo":{"name":"arduino-mcp","title":"Arduino MCP","version":"1.1.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"logging":{},"tools":{"listChanged":true}},"protocolVersion":"2025-11-25","serverInfo":{"name":"arduino-mcp","title":"Arduino MCP","version":"1.2.0"}}}
 
 // -> stdin (tools/call: serial_diagnose with invalid port)
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"serial_diagnose","arguments":{"port":"INVALID"}}}
@@ -164,7 +188,7 @@ Every tool declares explicit MCP `ToolAnnotations` (`readOnlyHint`, `destructive
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"code\":\"VALIDATION_ERROR\",\"message\":\"invalid Windows serial port \\\"INVALID\\\"\",\"hint\":\"Windows serial ports must match COM1..COM999 or \\\\\\\\.\\\\COM1..\\\\\\\\.\\\\COM999.\"}"}],"isError":true}}
 
 // <- stderr (isolated structured slog JSON)
-{"time":"2026-12-23T20:33:40.6207822Z","level":"INFO","msg":"starting arduino-mcp stdio server","version":"1.1.0","workspace":"C:\\workspace\\arduino-mcp","cli_binary":"arduino-cli","extra_build_roots":0}
+{"time":"2026-12-27T21:00:00.0000000Z","level":"INFO","msg":"starting arduino-mcp stdio server","version":"1.2.0","workspace":"C:\\workspace\\arduino-mcp","cli_binary":"arduino-cli","extra_build_roots":0}
 ```
 
 ---
@@ -175,14 +199,14 @@ Every tool declares explicit MCP `ToolAnnotations` (`readOnlyHint`, `destructive
 
 ```mermaid
 flowchart TD
-    L4["Layer 4: cmd/arduino-mcp & internal/mcpserver (Stdio Transport, Panic Guard)"]
-    L3["Layer 3: internal/service (DoctorService Facade)"]
-    L2A["internal/arduino (CLI v1 Adapter)"]
+    L4["Layer 4: cmd/arduino-mcp & internal/mcpserver (CLI, Stdio Transport, MCP Roots Sync, Panic Guard)"]
+    L3["Layer 3: internal/service (DoctorService Facade & FQBN/Port Inference)"]
+    L2A["internal/arduino (CLI v1 Adapter, Auto-Discovery, Error Classification)"]
     L2B["internal/artifacts (ELF & Manifest Resolver)"]
     L2C["internal/crash (ESP32/ESP8266 Parser & addr2line)"]
-    L2D["internal/serialmon (Port FSM, RingBuffer, Heuristics)"]
+    L2D["internal/serialmon (Port FSM, Bidirectional I/O, RingBuffer, Heuristics)"]
     L2E["internal/memreport (Flash/RAM & Deltas)"]
-    L1["Layer 1: internal/domain, internal/fsguard, internal/execx"]
+    L1["Layer 1: internal/domain, internal/fsguard (Multi-Root & URI Guard), internal/execx"]
 
     L4 --> L3
     L3 --> L2A & L2B & L2C & L2D & L2E
@@ -190,18 +214,22 @@ flowchart TD
     L2A & L2B & L2C & L2D & L2E --> L1
 ```
 
-- **Layer 1 (`domain`, `fsguard`, `execx`):** Shared `DoctorError` taxonomy, `Clock` interface, strict FQBN/port/hex validators, canonical workspace & read-only root confinement, and bounded direct-argv subprocess runner with OS child-tree cleanup (Windows Job Objects / Unix process groups).
-- **Layer 2 (`arduino`, `artifacts`, `crash`, `serialmon`, `memreport`):** Independent domain subsystems for `arduino-cli` v1 JSON parsing, cryptographic ELF freshness manifests, Xtensa/RISC-V/ESP8266 crash decoding, exclusive serial ownership FSM & heuristics, and Flash/RAM memory reporting.
-- **Layer 3 (`service`):** Single typed application facade composing all subsystems with upfront validation.
-- **Layer 4 (`mcpserver`, `cmd/arduino-mcp`):** Official `github.com/modelcontextprotocol/go-sdk` stdio server with boot-time `stdout` isolation, handler panic recovery, and graceful `CloseAll` teardown on `SIGINT`/`SIGTERM`/EOF.
+- **Layer 1 (`domain`, `fsguard`, `execx`):** Shared `DoctorError` taxonomy (incl. `CORE_NOT_INSTALLED` & `LIBRARY_MISSING`), `Clock` interface, strict FQBN/port/hex validators, `WorkspaceResolver` (`*WorkspaceGuard` & thread-safe `*WorkspaceSet`), strict RFC 8089 `ParseFileURI`, read-only root confinement, and bounded direct-argv subprocess runner with OS child-tree cleanup (Windows Job Objects / Unix process groups).
+- **Layer 2 (`arduino`, `artifacts`, `crash`, `serialmon`, `memreport`):** Independent domain subsystems for `arduino-cli` v1 JSON parsing & discovery, cryptographic ELF freshness manifests, Xtensa/RISC-V/ESP8266 crash parsing & decoding, exclusive bidirectional serial ownership FSM & heuristics, and Flash/RAM memory reporting.
+- **Layer 3 (`service`):** Single typed application facade composing all subsystems with upfront validation, `sketch.yaml`/manifest/board auto-inference, TTL metadata cache, and per-`build_path` compile locking.
+- **Layer 4 (`mcpserver`, `cmd/arduino-mcp`):** Official `github.com/modelcontextprotocol/go-sdk` stdio server with explicit `ToolAnnotations`, deadlock-free async coalesced `roots/list` sync, boot-time `stdout` isolation, handler panic recovery, ergonomic CLI (`doctor`, `init`, `serve`), and graceful `CloseAll` teardown on `SIGINT`/`SIGTERM`/EOF.
 
 ---
 
 ## Security & Performance Highlights
 
-- **Zero Shell Execution:** All external tools run via `exec.CommandContext` with allowlisted environments. Shell binaries (`cmd`, `powershell`, `sh`, `bash`, `wscript`, `cscript`, `mshta`, `wsl`, etc.) and Windows script/batch shims (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, etc. — including `PATH`-shadowed and extensionless paths) are explicitly blocked.
-- **TOCTOU & Path Confinement:** Sidecar reads (`.arduino-mcp-manifest.json`, `.arduino-mcp-memory.json`) use Go `os.OpenRoot` with `Lstat`, `O_NOFOLLOW | O_NONBLOCK` (Unix), and `os.SameFile` verification; ELF binaries and sketch sources use `os.OpenRoot`, `O_NONBLOCK` (Unix), and `f.Stat()` regular-file/size checks. Rejects `..`, NUL/control bytes, UNC/device paths, Windows reserved DOS names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`..`9`, `LPT0`..`9`), NTFS junction escapes, and destructive `--clean` paths targeting the sketch directory or `.git`.
-- **Bounded Memory & Graceful Teardown:** Hard caps on subprocess capture (2–4 MiB for `arduino-cli`, 2 MiB stdout / 512 KiB stderr for `addr2line`), ELF inspection (64 MiB), crash log window, decoded frames (512), closed serial sessions (64), and per-port O(1) circular serial ring buffers (1 MiB / 4,096 entries default). Handler panics are recovered and logged to `stderr` without skipping serial handle cleanup.
+- **Zero Shell Execution:** All external tools run via `exec.CommandContext` with allowlisted environments. Shell binaries (`cmd`, `powershell`, `sh`, `bash`, `wscript`, `cscript`, `mshta`, `wsl`, etc.) and Windows script/batch shims (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, etc. — including `PATH`-shadowed and extensionless paths) are explicitly blocked across both explicit and auto-discovered `arduino-cli` paths.
+- **TOCTOU & Multi-Root Path Confinement:** Sidecar reads (`.arduino-mcp-manifest.json`, `.arduino-mcp-memory.json`) and `sketch.yaml` reads use Go `os.OpenRoot` with `Lstat`, symlink/reparse rejection, `O_NOFOLLOW | O_NONBLOCK` (Unix for sidecars), and `os.SameFile` verification. Cross-root symlinks between authorized workspace roots are rejected on ELF resolution. Rejects `..`, NUL/control bytes, UNC/device paths, remote `file://` URIs, bare OS roots (`/` or `C:\`), Windows reserved DOS names, and destructive `--clean` paths targeting the sketch directory or `.git`.
+- **Bounded Memory, I/O & Graceful Teardown:**
+  - Single native binary (`~9.3 MiB` stripped on `windows/amd64`), zero CGO dependencies.
+  - Serial TX writes `<= 4,096` wire bytes; `wait_ms` / `wait_boot_ms` `<= 5,000` ms; `pulse_ms` `10–1,000` ms; `until_pattern` `<= 256` bytes (RE2 linear-time); `sketch.yaml` `<= 256` KiB.
+  - Subprocess capture capped at 2–4 MiB (`arduino-cli`) and 2 MiB stdout / 512 KiB stderr (`addr2line`); ELF inspection capped at 64 MiB; decoded frames capped at 512; closed serial sessions capped at 64; per-port O(1) ring buffer defaults to 1 MiB / 4,096 entries.
+  - Handler panics are recovered and logged to `stderr` without skipping serial handle cleanup.
 - **Non-Destructive Serial Diagnostics:** Never terminates external OS processes holding a serial port; returns structured `PORT_ACCESS_DENIED` diagnostics and safe manual recovery steps.
 - **Automated Security & Release Gates in CI:** GitHub Actions runs `gitleaks` secret scanning, `govulncheck`, `go test -race`, and `CGO_ENABLED=0` macOS (`darwin/arm64`, `darwin/amd64`) cross-build/`go vet` on Linux, plus `gofmt` / `CGO_ENABLED=0` build / `go vet` / `go test -count=1` on Windows; pushing a `vX.Y.Z` semver tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to verify and publish release archives with a SHA-256 `checksums.txt` for Windows, Linux, and macOS.
 
@@ -213,14 +241,14 @@ See [`.env.example`](.env.example) for a copyable reference template. All enviro
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `ARDUINO_MCP_WORKSPACE` | Current working directory | Workspace root confining sketches, build directories, manifests, and memory snapshots. |
+| `ARDUINO_MCP_WORKSPACE` | MCP `roots/list` or `cwd` | One or more workspace roots confining sketches, builds, manifests, and memory snapshots (OS path-list separated: `;` on Windows, `:` on Unix). Setting this pins roots and disables MCP `roots/list` updates. |
 | `ARDUINO_MCP_EXTRA_BUILD_ROOTS` | *(empty)* | Optional OS path-list separated (`;` on Windows, `:` on Unix) read-only external build roots for ELF/memory reads. |
-| `ARDUINO_MCP_CLI_PATH` | `arduino-cli` | Executable name or full path for `arduino-cli` v1. |
+| `ARDUINO_MCP_CLI_PATH` | *(auto-discovered)* | Optional explicit executable name or full path for `arduino-cli` v1. When unset, auto-discovers via `PATH` → Arduino IDE 2 → user bin directories. |
 | `ARDUINO_MCP_LOG_LEVEL` | `info` | Structured JSON log level written strictly to `stderr` (`debug`, `info`, `warn`, `error`). |
 | `ARDUINO_MCP_MEM_WARN_PCT` | `80` | Flash/RAM utilization warning threshold `(0, 100]`. |
 | `ARDUINO_MCP_MEM_CRITICAL_PCT` | `90` | Flash/RAM utilization critical threshold `(0, 100]`, must satisfy `warn <= critical`. |
 
-Managed builds default to `<workspace>/.arduino-mcp/build/<sketch-hash>` (ignored in `.gitignore`).
+Managed builds default to `<owning-root>/.arduino-mcp/build/<sketch-hash>` (ignored in `.gitignore`).
 
 ---
 
