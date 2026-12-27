@@ -31,6 +31,8 @@ type fakeService struct {
 	uploadFn  func(context.Context, service.UploadInput) (*service.UploadOutput, error)
 	startFn   func(context.Context, service.SerialStartInput) (*service.SerialStatusOutput, error)
 	readFn    func(context.Context, service.SerialReadInput) (*service.SerialReadOutput, error)
+	writeFn   func(context.Context, service.SerialWriteInput) (*service.SerialWriteOutput, error)
+	resetFn   func(context.Context, service.SerialResetInput) (*service.SerialResetOutput, error)
 	stopFn    func(context.Context, service.SerialStopInput) (*service.SerialStatusOutput, error)
 	diagFn    func(context.Context, service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error)
 	crashFn   func(context.Context, service.CrashDecodeInput) (*service.CrashDecodeOutput, error)
@@ -72,6 +74,18 @@ func (f *fakeService) SerialMonitorRead(ctx context.Context, in service.SerialRe
 		return f.readFn(ctx, in)
 	}
 	return &service.SerialReadOutput{Port: in.Port}, nil
+}
+func (f *fakeService) SerialMonitorWrite(ctx context.Context, in service.SerialWriteInput) (*service.SerialWriteOutput, error) {
+	if f.writeFn != nil {
+		return f.writeFn(ctx, in)
+	}
+	return &service.SerialWriteOutput{WriteResult: serialmon.WriteResult{Port: in.Port, BytesWritten: len(in.Data) + 1, LineEnding: serialmon.LineEndingLF}}, nil
+}
+func (f *fakeService) SerialMonitorReset(ctx context.Context, in service.SerialResetInput) (*service.SerialResetOutput, error) {
+	if f.resetFn != nil {
+		return f.resetFn(ctx, in)
+	}
+	return &service.SerialResetOutput{ResetResult: serialmon.ResetResult{Port: in.Port, Mode: serialmon.ResetModeESP32, PulseMS: serialmon.DefaultResetPulseMS}}, nil
 }
 func (f *fakeService) SerialMonitorStop(ctx context.Context, in service.SerialStopInput) (*service.SerialStatusOutput, error) {
 	if f.stopFn != nil {
@@ -198,7 +212,7 @@ func TestServer_ProtocolToolsErrorsAndIsolation(t *testing.T) {
 		t.Fatalf("client.Connect() error = %v", err)
 	}
 
-	// 1. Verify exact 10 registered tool names.
+	// 1. Verify exact 12 registered tool names.
 	listRes, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools() error = %v", err)
@@ -215,8 +229,10 @@ func TestServer_ProtocolToolsErrorsAndIsolation(t *testing.T) {
 		"memory_report",
 		"serial_diagnose",
 		"serial_monitor_read",
+		"serial_monitor_reset",
 		"serial_monitor_start",
 		"serial_monitor_stop",
+		"serial_monitor_write",
 		"sketch_compile",
 		"sketch_upload",
 	}
@@ -536,6 +552,8 @@ func TestServer_ToolAnnotations(t *testing.T) {
 		"sketch_compile":           {readOnly: false, destructive: false, idempotent: true, openWorld: false},
 		"sketch_upload":            {readOnly: false, destructive: true, idempotent: false, openWorld: false},
 		"serial_monitor_start":     {readOnly: false, destructive: false, idempotent: false, openWorld: false},
+		"serial_monitor_write":     {readOnly: false, destructive: false, idempotent: false, openWorld: false},
+		"serial_monitor_reset":     {readOnly: false, destructive: true, idempotent: false, openWorld: false},
 		"serial_monitor_stop":      {readOnly: false, destructive: false, idempotent: true, openWorld: false},
 	}
 
@@ -576,5 +594,123 @@ func TestServer_ToolAnnotations(t *testing.T) {
 		if !seen[name] {
 			t.Errorf("missing expected tool %q", name)
 		}
+	}
+}
+
+func TestServer_SerialWriteResetAndReadWaitTools(t *testing.T) {
+	var gotRead service.SerialReadInput
+	var gotWrite service.SerialWriteInput
+	var gotReset service.SerialResetInput
+
+	svc := &fakeService{
+		readFn: func(_ context.Context, in service.SerialReadInput) (*service.SerialReadOutput, error) {
+			gotRead = in
+			return &service.SerialReadOutput{
+				Port: in.Port,
+				ReadResult: serialmon.ReadResult{
+					Entries: []serialmon.LogEntry{{Seq: 1, Text: "READY"}},
+					Matched: true,
+				},
+			}, nil
+		},
+		writeFn: func(_ context.Context, in service.SerialWriteInput) (*service.SerialWriteOutput, error) {
+			gotWrite = in
+			return &service.SerialWriteOutput{
+				WriteResult: serialmon.WriteResult{
+					Port:         in.Port,
+					BytesWritten: len(in.Data) + 2,
+					LineEnding:   in.LineEnding,
+				},
+			}, nil
+		},
+		resetFn: func(_ context.Context, in service.SerialResetInput) (*service.SerialResetOutput, error) {
+			gotReset = in
+			return &service.SerialResetOutput{
+				ResetResult: serialmon.ResetResult{
+					Port:    in.Port,
+					Mode:    in.Mode,
+					PulseMS: in.PulseMS,
+				},
+			}, nil
+		},
+	}
+
+	srv, err := New(svc, Options{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- srv.Run(ctx, &mcp.IOTransport{Reader: c2sR, Writer: s2cW})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "serial-tools-test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: s2cR, Writer: c2sW}, nil)
+	if err != nil {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+		t.Fatalf("client.Connect() error = %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		_ = c2sW.Close()
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not shut down cleanly")
+		}
+	}()
+
+	wRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "serial_monitor_write",
+		Arguments: map[string]any{
+			"port":        "COM5",
+			"data":        "help",
+			"line_ending": "crlf",
+		},
+	})
+	if err != nil || wRes.IsError {
+		t.Fatalf("serial_monitor_write failed: res=%+v err=%v", wRes, err)
+	}
+	if gotWrite.Port != "COM5" || gotWrite.Data != "help" || gotWrite.LineEnding != "crlf" {
+		t.Fatalf("unexpected write input: %+v", gotWrite)
+	}
+
+	rRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "serial_monitor_reset",
+		Arguments: map[string]any{
+			"port":     "COM5",
+			"mode":     "esp32",
+			"pulse_ms": 120,
+		},
+	})
+	if err != nil || rRes.IsError {
+		t.Fatalf("serial_monitor_reset failed: res=%+v err=%v", rRes, err)
+	}
+	if gotReset.Port != "COM5" || gotReset.Mode != "esp32" || gotReset.PulseMS != 120 {
+		t.Fatalf("unexpected reset input: %+v", gotReset)
+	}
+
+	readRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "serial_monitor_read",
+		Arguments: map[string]any{
+			"port":          "COM5",
+			"since":         1,
+			"limit":         50,
+			"wait_ms":       1500,
+			"until_pattern": "^READY$",
+		},
+	})
+	if err != nil || readRes.IsError {
+		t.Fatalf("serial_monitor_read failed: res=%+v err=%v", readRes, err)
+	}
+	if gotRead.Port != "COM5" || gotRead.Since != 1 || gotRead.Limit != 50 || gotRead.WaitMS != 1500 || gotRead.UntilPattern != "^READY$" {
+		t.Fatalf("unexpected read input: %+v", gotRead)
 	}
 }

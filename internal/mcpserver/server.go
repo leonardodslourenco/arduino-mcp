@@ -31,6 +31,8 @@ type Service interface {
 	SketchUpload(ctx context.Context, in service.UploadInput) (*service.UploadOutput, error)
 	SerialMonitorStart(ctx context.Context, in service.SerialStartInput) (*service.SerialStatusOutput, error)
 	SerialMonitorRead(ctx context.Context, in service.SerialReadInput) (*service.SerialReadOutput, error)
+	SerialMonitorWrite(ctx context.Context, in service.SerialWriteInput) (*service.SerialWriteOutput, error)
+	SerialMonitorReset(ctx context.Context, in service.SerialResetInput) (*service.SerialResetOutput, error)
 	SerialMonitorStop(ctx context.Context, in service.SerialStopInput) (*service.SerialStatusOutput, error)
 	SerialDiagnose(ctx context.Context, in service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error)
 	CrashDecode(ctx context.Context, in service.CrashDecodeInput) (*service.CrashDecodeOutput, error)
@@ -51,7 +53,7 @@ type Server struct {
 	onShutdown func(ctx context.Context) error
 }
 
-// New constructs a Server and registers all 10 typed MCP tools.
+// New constructs a Server and registers all 12 typed MCP tools.
 func New(svc Service, opts Options) (*Server, error) {
 	if svc == nil {
 		return nil, domain.NewError(domain.ErrValidation, "service dependency is required", "")
@@ -107,12 +109,24 @@ func New(svc Service, opts Options) (*Server, error) {
 		IdempotentHint:  false,
 		OpenWorldHint:   boolPtr(false),
 	}, svc.SerialMonitorStart)
-	registerTool(s, "serial_monitor_read", "Read buffered serial monitor entries with monotonic cursor metadata.", &mcp.ToolAnnotations{
+	registerTool(s, "serial_monitor_read", "Read buffered serial monitor entries with monotonic cursor metadata, optional long-poll wait_ms, and until_pattern regex matching.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
 	}, svc.SerialMonitorRead)
+	registerTool(s, "serial_monitor_write", "Write data with configurable line ending (lf, crlf, cr, none) to an actively monitored serial port.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  false,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.SerialMonitorWrite)
+	registerTool(s, "serial_monitor_reset", "Pulse DTR/RTS modem control lines (esp32, dtr, rts) to reset a board connected to an actively monitored serial port.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(true),
+		IdempotentHint:  false,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.SerialMonitorReset)
 	registerTool(s, "serial_monitor_stop", "Idempotently stop serial monitoring on a port and release its OS handle.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(false),

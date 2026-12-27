@@ -71,6 +71,7 @@ type ReadResult struct {
 	OldestAvailable uint64     `json:"oldest_available"`
 	CursorTruncated bool       `json:"cursor_truncated"`
 	DroppedEntries  uint64     `json:"dropped_entries"`
+	Matched         bool       `json:"matched"`
 }
 
 // BufferStats summarizes current capacity usage and lifetime counters of a RingBuffer.
@@ -122,6 +123,8 @@ type RingBuffer struct {
 	rawTailPos     int
 	rawTailLen     int
 	rawTailWrapped bool
+
+	notifyCh chan struct{}
 }
 
 // NewRingBuffer creates a bounded RingBuffer with validated/clamped limits.
@@ -277,7 +280,39 @@ func (r *RingBuffer) FlushPartial(now time.Time) bool {
 func (r *RingBuffer) Read(since uint64, limit int) ReadResult {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.readLocked(since, limit)
+}
 
+// ReadWithWatch returns entries with Seq > since atomically alongside a broadcast
+// channel that closes on the next emitted line, dropped oversized line, Reset, or Notify.
+func (r *RingBuffer) ReadWithWatch(since uint64, limit int) (ReadResult, <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.readLocked(since, limit), r.watchChLocked()
+}
+
+// Notify wakes all goroutines currently waiting on channels returned by ReadWithWatch.
+func (r *RingBuffer) Notify() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.notifyLocked()
+}
+
+func (r *RingBuffer) watchChLocked() <-chan struct{} {
+	if r.notifyCh == nil {
+		r.notifyCh = make(chan struct{})
+	}
+	return r.notifyCh
+}
+
+func (r *RingBuffer) notifyLocked() {
+	if r.notifyCh != nil {
+		close(r.notifyCh)
+		r.notifyCh = nil
+	}
+}
+
+func (r *RingBuffer) readLocked(since uint64, limit int) ReadResult {
 	res := ReadResult{
 		DroppedEntries: r.droppedEntries,
 	}
@@ -442,6 +477,7 @@ func (r *RingBuffer) Reset() {
 	r.rawTailPos = 0
 	r.rawTailLen = 0
 	r.rawTailWrapped = false
+	r.notifyLocked()
 }
 
 func (r *RingBuffer) copyRangeLocked(dst []LogEntry, startOffset, take int) {
@@ -509,6 +545,7 @@ func (r *RingBuffer) emitLineLocked(text string, partial bool, ts time.Time) {
 
 	if entryBytes > r.maxBytes {
 		r.droppedEntries++
+		r.notifyLocked()
 		return
 	}
 
@@ -528,6 +565,7 @@ func (r *RingBuffer) emitLineLocked(text string, partial bool, ts time.Time) {
 	r.ring[tail] = entry
 	r.count++
 	r.bytes += entryBytes
+	r.notifyLocked()
 }
 
 func (r *RingBuffer) resetPartialLocked() {

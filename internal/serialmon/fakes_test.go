@@ -97,6 +97,11 @@ type readEvent struct {
 	err  error
 }
 
+type modemEvent struct {
+	line  string // "DTR" or "RTS"
+	value bool
+}
+
 type fakeSerialPort struct {
 	events      chan readEvent
 	closeCh     chan struct{}
@@ -107,6 +112,16 @@ type fakeSerialPort struct {
 	readEntered chan struct{}
 	enterOnce   sync.Once
 	unblockCh   chan struct{}
+
+	ioMu          sync.Mutex
+	written       []byte
+	writeChunks   [][]byte
+	modemEvents   []modemEvent
+	onWrite       func(p []byte) (int, error)
+	onSetDTR      func(dtr bool) error
+	onSetRTS      func(rts bool) error
+	activeWriters atomic.Int32
+	maxWriters    atomic.Int32
 }
 
 func newFakeSerialPort() *fakeSerialPort {
@@ -158,6 +173,80 @@ func (p *fakeSerialPort) Read(buf []byte) (int, error) {
 		}
 		return 0, ev.err
 	}
+}
+
+func (p *fakeSerialPort) Write(data []byte) (int, error) {
+	cur := p.activeWriters.Add(1)
+	for {
+		prev := p.maxWriters.Load()
+		if cur <= prev || p.maxWriters.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer p.activeWriters.Add(-1)
+
+	p.ioMu.Lock()
+	fn := p.onWrite
+	p.ioMu.Unlock()
+
+	if fn != nil {
+		n, err := fn(data)
+		if n > 0 && n <= len(data) {
+			cp := make([]byte, n)
+			copy(cp, data[:n])
+			p.ioMu.Lock()
+			p.written = append(p.written, cp...)
+			p.writeChunks = append(p.writeChunks, cp)
+			p.ioMu.Unlock()
+		}
+		return n, err
+	}
+
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	p.ioMu.Lock()
+	p.written = append(p.written, cp...)
+	p.writeChunks = append(p.writeChunks, cp)
+	p.ioMu.Unlock()
+	return len(data), nil
+}
+
+func (p *fakeSerialPort) SetDTR(dtr bool) error {
+	p.ioMu.Lock()
+	fn := p.onSetDTR
+	p.modemEvents = append(p.modemEvents, modemEvent{line: "DTR", value: dtr})
+	p.ioMu.Unlock()
+	if fn != nil {
+		return fn(dtr)
+	}
+	return nil
+}
+
+func (p *fakeSerialPort) SetRTS(rts bool) error {
+	p.ioMu.Lock()
+	fn := p.onSetRTS
+	p.modemEvents = append(p.modemEvents, modemEvent{line: "RTS", value: rts})
+	p.ioMu.Unlock()
+	if fn != nil {
+		return fn(rts)
+	}
+	return nil
+}
+
+func (p *fakeSerialPort) Written() []byte {
+	p.ioMu.Lock()
+	defer p.ioMu.Unlock()
+	out := make([]byte, len(p.written))
+	copy(out, p.written)
+	return out
+}
+
+func (p *fakeSerialPort) ModemEvents() []modemEvent {
+	p.ioMu.Lock()
+	defer p.ioMu.Unlock()
+	out := make([]modemEvent, len(p.modemEvents))
+	copy(out, p.modemEvents)
+	return out
 }
 
 func (p *fakeSerialPort) Close() error {

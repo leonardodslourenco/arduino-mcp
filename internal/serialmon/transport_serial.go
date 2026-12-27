@@ -51,6 +51,18 @@ func (p *realSerialPort) Read(buf []byte) (int, error) {
 	return p.port.Read(buf)
 }
 
+func (p *realSerialPort) Write(buf []byte) (int, error) {
+	return p.port.Write(buf)
+}
+
+func (p *realSerialPort) SetDTR(dtr bool) error {
+	return p.port.SetDTR(dtr)
+}
+
+func (p *realSerialPort) SetRTS(rts bool) error {
+	return p.port.SetRTS(rts)
+}
+
 func (p *realSerialPort) Close() error {
 	p.closeOnce.Do(func() {
 		p.closeErr = p.port.Close()

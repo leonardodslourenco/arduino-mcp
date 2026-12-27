@@ -917,9 +917,11 @@ func (s *DoctorService) SerialMonitorStart(ctx context.Context, in SerialStartIn
 
 // SerialReadInput configures serial_monitor_read.
 type SerialReadInput struct {
-	Port  string `json:"port" jsonschema:"Serial port name to read buffered entries from"`
-	Since uint64 `json:"since,omitempty" jsonschema:"Return entries with sequence number greater than this cursor"`
-	Limit int    `json:"limit,omitempty" jsonschema:"Maximum number of entries to return (default 200, max 4096)"`
+	Port         string `json:"port" jsonschema:"Serial port name to read buffered entries from"`
+	Since        uint64 `json:"since,omitempty" jsonschema:"Return entries with sequence number greater than this cursor"`
+	Limit        int    `json:"limit,omitempty" jsonschema:"Maximum number of entries to return (default 200, max 4096)"`
+	WaitMS       int    `json:"wait_ms,omitempty" jsonschema:"Optional long-poll timeout in milliseconds (0-5000)"`
+	UntilPattern string `json:"until_pattern,omitempty" jsonschema:"Optional RE2 regex to wait for when wait_ms > 0 (max 256 bytes)"`
 }
 
 // SerialReadOutput wraps buffered serial entries and cursor metadata.
@@ -929,7 +931,7 @@ type SerialReadOutput struct {
 }
 
 // SerialMonitorRead reads buffered serial output entries with cursor metadata.
-func (s *DoctorService) SerialMonitorRead(_ context.Context, in SerialReadInput) (*SerialReadOutput, error) {
+func (s *DoctorService) SerialMonitorRead(ctx context.Context, in SerialReadInput) (*SerialReadOutput, error) {
 	if err := fsguard.ValidatePort(in.Port); err != nil {
 		return nil, err
 	}
@@ -946,15 +948,73 @@ func (s *DoctorService) SerialMonitorRead(_ context.Context, in SerialReadInput)
 	} else if limit > maxSerialReadLimit {
 		limit = maxSerialReadLimit
 	}
-	res, err := s.serial.ReadMonitor(serialmon.ReadRequest{
-		Port:  in.Port,
-		Since: in.Since,
-		Limit: limit,
+	res, err := s.serial.ReadMonitor(ctx, serialmon.ReadRequest{
+		Port:         in.Port,
+		Since:        in.Since,
+		Limit:        limit,
+		WaitMS:       in.WaitMS,
+		UntilPattern: in.UntilPattern,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &SerialReadOutput{Port: in.Port, ReadResult: res}, nil
+}
+
+// SerialWriteInput configures serial_monitor_write.
+type SerialWriteInput struct {
+	Port       string `json:"port" jsonschema:"Serial port name to write to"`
+	Data       string `json:"data" jsonschema:"Text payload to send to the active serial monitor"`
+	LineEnding string `json:"line_ending,omitempty" jsonschema:"Line ending to append: lf (default), crlf, cr, or none"`
+}
+
+// SerialWriteOutput wraps WriteResult for MCP serialization.
+type SerialWriteOutput struct {
+	serialmon.WriteResult
+}
+
+// SerialMonitorWrite writes data to an actively monitored serial port.
+func (s *DoctorService) SerialMonitorWrite(ctx context.Context, in SerialWriteInput) (*SerialWriteOutput, error) {
+	if err := fsguard.ValidatePort(in.Port); err != nil {
+		return nil, err
+	}
+	res, err := s.serial.WriteMonitor(ctx, serialmon.WriteRequest{
+		Port:       in.Port,
+		Data:       in.Data,
+		LineEnding: in.LineEnding,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &SerialWriteOutput{WriteResult: res}, nil
+}
+
+// SerialResetInput configures serial_monitor_reset.
+type SerialResetInput struct {
+	Port    string `json:"port" jsonschema:"Serial port name to reset"`
+	Mode    string `json:"mode,omitempty" jsonschema:"Reset mode: esp32 (default), dtr, or rts"`
+	PulseMS int    `json:"pulse_ms,omitempty" jsonschema:"Pulse duration in milliseconds (10-1000, default 100)"`
+}
+
+// SerialResetOutput wraps ResetResult for MCP serialization.
+type SerialResetOutput struct {
+	serialmon.ResetResult
+}
+
+// SerialMonitorReset pulses DTR/RTS modem control lines on an actively monitored serial port.
+func (s *DoctorService) SerialMonitorReset(ctx context.Context, in SerialResetInput) (*SerialResetOutput, error) {
+	if err := fsguard.ValidatePort(in.Port); err != nil {
+		return nil, err
+	}
+	res, err := s.serial.ResetMonitor(ctx, serialmon.ResetRequest{
+		Port:    in.Port,
+		Mode:    in.Mode,
+		PulseMS: in.PulseMS,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &SerialResetOutput{ResetResult: res}, nil
 }
 
 // SerialMonitorStop idempotently stops monitoring on a port.

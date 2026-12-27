@@ -62,9 +62,12 @@ func (c OpenConfig) Validate() (OpenConfig, error) {
 	return c, nil
 }
 
-// SerialPort is the narrow read/close abstraction over an open OS serial handle.
+// SerialPort is the narrow read/write/control/close abstraction over an open OS serial handle.
 type SerialPort interface {
 	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+	SetDTR(dtr bool) error
+	SetRTS(rts bool) error
 	Close() error
 }
 

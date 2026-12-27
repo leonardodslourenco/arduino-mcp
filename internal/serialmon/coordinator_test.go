@@ -1,6 +1,7 @@
 package serialmon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 func testPort(n int) string {
@@ -66,7 +68,7 @@ func TestCoordinator_MonitorLifecycleAndBusyState(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	res, err := coord.ReadMonitor(ReadRequest{Port: p, Since: 0, Limit: 10})
+	res, err := coord.ReadMonitor(context.Background(), ReadRequest{Port: p, Since: 0, Limit: 10})
 	if err != nil {
 		t.Fatalf("ReadMonitor failed: %v", err)
 	}
@@ -75,7 +77,7 @@ func TestCoordinator_MonitorLifecycleAndBusyState(t *testing.T) {
 	}
 
 	clk.Advance(DefaultIdleFlush)
-	res2, err := coord.ReadMonitor(ReadRequest{Port: p, Since: res.NextCursor, Limit: 10})
+	res2, err := coord.ReadMonitor(context.Background(), ReadRequest{Port: p, Since: res.NextCursor, Limit: 10})
 	if err != nil {
 		t.Fatalf("ReadMonitor after idle flush failed: %v", err)
 	}
@@ -148,7 +150,7 @@ func TestCoordinator_UploadLockNoProbeAndNonBlockingCallback(t *testing.T) {
 			if st.State != domain.PortStateUploading {
 				return UploadOutcome{}, fmt.Errorf("expected uploading state, got %s", st.State)
 			}
-			if _, err := coord.ReadMonitor(ReadRequest{Port: p}); err != nil {
+			if _, err := coord.ReadMonitor(context.Background(), ReadRequest{Port: p}); err != nil {
 				return UploadOutcome{}, err
 			}
 			_ = coord.Diagnose(p)
@@ -445,7 +447,7 @@ func TestCoordinator_USBCDCPortMigration(t *testing.T) {
 		if coord.Status(portNew).State != domain.PortStateMonitoring {
 			t.Fatalf("expected new port monitoring after migration")
 		}
-		bufRes, err := coord.ReadMonitor(ReadRequest{Port: portNew})
+		bufRes, err := coord.ReadMonitor(context.Background(), ReadRequest{Port: portNew})
 		if err != nil || len(bufRes.Entries) != 1 || bufRes.Entries[0].Text != "pre-upload line" {
 			t.Fatalf("expected buffer preserved on migrated port, got %+v err=%v", bufRes, err)
 		}
@@ -649,7 +651,7 @@ func TestCoordinator_ConcurrentListStatesAndStatus(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 50; i++ {
-			_, _ = coord.ReadMonitor(ReadRequest{Port: p})
+			_, _ = coord.ReadMonitor(context.Background(), ReadRequest{Port: p})
 			_ = coord.Diagnose(p)
 		}
 	}()
@@ -815,4 +817,709 @@ func TestCoordinator_BoundedClosedSessionsReadLatestAndNilCtx(t *testing.T) {
 	if err := coord.CloseAll(nil); err != nil {
 		t.Fatalf("CloseAll(nil ctx) error = %v", err)
 	}
+}
+
+func TestCoordinator_WriteMonitor(t *testing.T) {
+	p := testPort(7)
+
+	t.Run("line endings defaults empty and bounds", func(t *testing.T) {
+		opener := newFakeSerialOpener()
+		port := newFakeSerialPort()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener)
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		// Closed port fast-fails.
+		if _, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "AT"}); !domain.IsCode(err, domain.ErrPortBusyInState) {
+			t.Fatalf("expected ErrPortBusyInState on closed port, got %v", err)
+		}
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name   string
+			data   string
+			ending string
+			want   string
+			wantLE string
+		}{
+			{name: "default lf", data: "ping", ending: "", want: "ping\n", wantLE: LineEndingLF},
+			{name: "explicit lf", data: "a", ending: LineEndingLF, want: "a\n", wantLE: LineEndingLF},
+			{name: "crlf", data: "b", ending: LineEndingCRLF, want: "b\r\n", wantLE: LineEndingCRLF},
+			{name: "cr", data: "c", ending: LineEndingCR, want: "c\r", wantLE: LineEndingCR},
+			{name: "none", data: "d", ending: LineEndingNone, want: "d", wantLE: LineEndingNone},
+			{name: "empty data with lf", data: "", ending: LineEndingLF, want: "\n", wantLE: LineEndingLF},
+		}
+		var totalWant strings.Builder
+		for _, tc := range cases {
+			res, err := coord.WriteMonitor(context.Background(), WriteRequest{
+				Port:       p,
+				Data:       tc.data,
+				LineEnding: tc.ending,
+			})
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+			if res.BytesWritten != len(tc.want) || res.LineEnding != tc.wantLE || res.Port != p {
+				t.Fatalf("%s: got %+v, want bytes=%d le=%q", tc.name, res, len(tc.want), tc.wantLE)
+			}
+			totalWant.WriteString(tc.want)
+		}
+		if string(port.Written()) != totalWant.String() {
+			t.Fatalf("wire bytes = %q, want %q", port.Written(), totalWant.String())
+		}
+
+		// Invalid line ending.
+		if _, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "x", LineEnding: "bogus"}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("expected ErrValidation for invalid line_ending, got %v", err)
+		}
+		// Empty wire ("" + none) rejected.
+		if _, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "", LineEnding: LineEndingNone}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("expected ErrValidation for empty wire payload, got %v", err)
+		}
+		// Exact MaxWriteBytes accepted (4095 + '\n' = 4096).
+		if res, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: strings.Repeat("x", MaxWriteBytes-1), LineEnding: LineEndingLF}); err != nil || res.BytesWritten != MaxWriteBytes {
+			t.Fatalf("expected %d wire bytes accepted, got res=%+v err=%v", MaxWriteBytes, res, err)
+		}
+		// MaxWriteBytes+1 rejected (4096 + '\n' = 4097).
+		if _, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: strings.Repeat("x", MaxWriteBytes), LineEnding: LineEndingLF}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("expected ErrValidation for %d wire bytes, got %v", MaxWriteBytes+1, err)
+		}
+		// nil ctx works.
+		if _, err := coord.WriteMonitor(nil, WriteRequest{Port: p, Data: "ok", LineEnding: LineEndingNone}); err != nil {
+			t.Fatalf("WriteMonitor(nil ctx) error = %v", err)
+		}
+	})
+
+	t.Run("short write loop guards and partial error details", func(t *testing.T) {
+		opener := newFakeSerialOpener()
+		port := newFakeSerialPort()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener)
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Short write succeeds across 3 chunks.
+		port.onWrite = func(data []byte) (int, error) {
+			if len(data) > 2 {
+				return 2, nil
+			}
+			return len(data), nil
+		}
+		res, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "abcdef", LineEnding: LineEndingNone})
+		if err != nil || res.BytesWritten != 6 {
+			t.Fatalf("short write got res=%+v err=%v, want 6/nil", res, err)
+		}
+
+		// n==0 && err==nil guard -> ErrInternal.
+		port.onWrite = func([]byte) (int, error) { return 0, nil }
+		if _, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "xy", LineEnding: LineEndingNone}); !domain.IsCode(err, domain.ErrInternal) {
+			t.Fatalf("expected ErrInternal for zero-progress write, got %v", err)
+		}
+
+		// Out-of-bounds n guard -> ErrInternal.
+		port.onWrite = func(data []byte) (int, error) { return len(data) + 1, nil }
+		if _, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "xy", LineEnding: LineEndingNone}); !domain.IsCode(err, domain.ErrInternal) {
+			t.Fatalf("expected ErrInternal for invalid write count, got %v", err)
+		}
+
+		// Partial write followed by classified port error carries bytes_written in DoctorError.Details.
+		call := 0
+		port.onWrite = func(data []byte) (int, error) {
+			call++
+			if call == 1 {
+				return 2, nil
+			}
+			return 1, errors.New("permission denied")
+		}
+		partRes, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "hello", LineEnding: LineEndingNone})
+		if err == nil || partRes.BytesWritten != 3 {
+			t.Fatalf("partial write got res=%+v err=%v, want 3/error", partRes, err)
+		}
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Details["bytes_written"] != 3 {
+			t.Fatalf("expected DoctorError details bytes_written=3, got %v", err)
+		}
+
+		// Partial write followed by unclassified error preserves partial BytesWritten and error.
+		port.onWrite = func(data []byte) (int, error) {
+			return 1, errors.New("transport reset")
+		}
+		unclassRes, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "hello", LineEnding: LineEndingNone})
+		if err == nil || unclassRes.BytesWritten != 1 || err.Error() != "transport reset" {
+			t.Fatalf("unclassified partial write got res=%+v err=%v, want 1/'transport reset'", unclassRes, err)
+		}
+	})
+
+	t.Run("opening in-flight and uploading fast-fail plus concurrent serialization", func(t *testing.T) {
+		openEntered := make(chan struct{})
+		releaseOpen := make(chan struct{})
+		port := newFakeSerialPort()
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) {
+			close(openEntered)
+			<-releaseOpen
+			return port, nil
+		}
+		coord := NewPortCoordinator(opener, WithReleaseGrace(0))
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		startDone := make(chan error, 1)
+		go func() {
+			_, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200})
+			startDone <- err
+		}()
+		<-openEntered
+
+		// While StartMonitor has state=monitoring but port==nil, WriteMonitor fast-fails.
+		if _, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "hi"}); !domain.IsCode(err, domain.ErrPortBusyInState) {
+			t.Fatalf("expected ErrPortBusyInState during in-flight StartMonitor, got %v", err)
+		}
+		close(releaseOpen)
+		if err := <-startDone; err != nil {
+			t.Fatal(err)
+		}
+
+		// Concurrent writes are serialized by s.writeMu.
+		port.onWrite = func(data []byte) (int, error) {
+			time.Sleep(5 * time.Millisecond)
+			return len(data), nil
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "msg"}); err != nil {
+					t.Errorf("concurrent write failed: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+		if port.maxWriters.Load() != 1 {
+			t.Fatalf("expected max concurrent writers=1, got %d", port.maxWriters.Load())
+		}
+
+		// Blocked write is interrupted without deadlocking StopMonitor.
+		writeEntered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		port.onWrite = func(data []byte) (int, error) {
+			close(writeEntered)
+			<-releaseWrite
+			return 1, nil
+		}
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "ab", LineEnding: LineEndingNone})
+			writeErrCh <- err
+		}()
+		<-writeEntered
+		stopDone := make(chan error, 1)
+		go func() {
+			_, err := coord.StopMonitor(context.Background(), p)
+			stopDone <- err
+		}()
+		// StopMonitor must complete even while write is blocked!
+		select {
+		case err := <-stopDone:
+			if err != nil {
+				t.Fatalf("StopMonitor failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("StopMonitor deadlocked waiting on blocked WriteMonitor")
+		}
+		close(releaseWrite)
+		if wErr := <-writeErrCh; !domain.IsCode(wErr, domain.ErrPortBusyInState) {
+			t.Fatalf("expected ErrPortBusyInState when session stopped mid-write, got %v", wErr)
+		}
+
+		// Write during uploading fast-fails.
+		_, err := coord.WithUploadLock(context.Background(), UploadLockRequest{Port: p}, func(ctx context.Context) (UploadOutcome, error) {
+			if _, wErr := coord.WriteMonitor(ctx, WriteRequest{Port: p, Data: "nope"}); !domain.IsCode(wErr, domain.ErrPortBusyInState) {
+				t.Errorf("expected ErrPortBusyInState during upload, got %v", wErr)
+			}
+			return UploadOutcome{}, nil
+		})
+		if err != nil {
+			t.Fatalf("WithUploadLock failed: %v", err)
+		}
+	})
+}
+
+func TestCoordinator_ResetMonitor(t *testing.T) {
+	p := testPort(8)
+
+	t.Run("modes sequence and pulse bounds", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))
+		port := newFakeSerialPort()
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener, WithClock(clk))
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		// Closed port fast-fails.
+		if _, err := coord.ResetMonitor(context.Background(), ResetRequest{Port: p}); !domain.IsCode(err, domain.ErrPortBusyInState) {
+			t.Fatalf("expected ErrPortBusyInState on closed port, got %v", err)
+		}
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Invalid mode and pulse bounds.
+		if _, err := coord.ResetMonitor(context.Background(), ResetRequest{Port: p, Mode: "invalid"}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("expected ErrValidation for invalid mode, got %v", err)
+		}
+		for _, badPulse := range []int{-1, 9, 1001} {
+			if _, err := coord.ResetMonitor(context.Background(), ResetRequest{Port: p, PulseMS: badPulse}); !domain.IsCode(err, domain.ErrValidation) {
+				t.Fatalf("expected ErrValidation for pulse_ms=%d, got %v", badPulse, err)
+			}
+		}
+
+		runMode := func(mode string, pulseMS, wantPulse int, wantEvents []modemEvent) {
+			t.Helper()
+			port.ioMu.Lock()
+			port.modemEvents = nil
+			port.ioMu.Unlock()
+
+			done := make(chan struct {
+				res ResetResult
+				err error
+			}, 1)
+			go func() {
+				res, err := coord.ResetMonitor(context.Background(), ResetRequest{Port: p, Mode: mode, PulseMS: pulseMS})
+				done <- struct {
+					res ResetResult
+					err error
+				}{res, err}
+			}()
+			if !clk.WaitForWaiters(1, 2*time.Second) {
+				t.Fatalf("mode %q: expected fake clock waiter for pulse", mode)
+			}
+			// Advancing by wantPulse-1ms must NOT complete.
+			clk.Advance(time.Duration(wantPulse-1) * time.Millisecond)
+			select {
+			case out := <-done:
+				t.Fatalf("mode %q: reset finished early: %+v", mode, out)
+			case <-time.After(20 * time.Millisecond):
+			}
+			clk.Advance(time.Millisecond)
+			out := <-done
+			if out.err != nil {
+				t.Fatalf("mode %q: unexpected error: %v", mode, out.err)
+			}
+			wantMode := mode
+			if wantMode == "" {
+				wantMode = ResetModeESP32
+			}
+			if out.res.Mode != wantMode || out.res.PulseMS != wantPulse || out.res.Port != p {
+				t.Fatalf("mode %q: got %+v, want mode=%q pulse=%d", mode, out.res, wantMode, wantPulse)
+			}
+			got := port.ModemEvents()
+			if len(got) != len(wantEvents) {
+				t.Fatalf("mode %q: events=%+v, want %+v", mode, got, wantEvents)
+			}
+			for i := range wantEvents {
+				if got[i] != wantEvents[i] {
+					t.Fatalf("mode %q: event[%d]=%+v, want %+v", mode, i, got[i], wantEvents[i])
+				}
+			}
+		}
+
+		runMode("", 0, DefaultResetPulseMS, []modemEvent{
+			{line: "DTR", value: false},
+			{line: "RTS", value: true},
+			{line: "RTS", value: false},
+		})
+		runMode(ResetModeESP32, MinResetPulseMS, MinResetPulseMS, []modemEvent{
+			{line: "DTR", value: false},
+			{line: "RTS", value: true},
+			{line: "RTS", value: false},
+		})
+		runMode(ResetModeDTR, MaxResetPulseMS, MaxResetPulseMS, []modemEvent{
+			{line: "DTR", value: true},
+			{line: "DTR", value: false},
+		})
+		runMode(ResetModeRTS, 50, 50, []modemEvent{
+			{line: "RTS", value: true},
+			{line: "RTS", value: false},
+		})
+	})
+
+	t.Run("caller ctx cancel during pulse deasserts and returns ctx error verbatim", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))
+		port := newFakeSerialPort()
+		port.onSetRTS = func(rts bool) error {
+			if !rts {
+				return errors.New("deassert failure should not overwrite ctx error")
+			}
+			return nil
+		}
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener, WithClock(clk))
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := coord.ResetMonitor(ctx, ResetRequest{Port: p, Mode: ResetModeESP32, PulseMS: 500})
+			errCh <- err
+		}()
+		if !clk.WaitForWaiters(1, 2*time.Second) {
+			t.Fatal("expected pulse waiter")
+		}
+		cancel()
+		err := <-errCh
+		if err != context.Canceled {
+			t.Fatalf("expected verbatim context.Canceled, got %v", err)
+		}
+		ev := port.ModemEvents()
+		if len(ev) != 3 || ev[2] != (modemEvent{line: "RTS", value: false}) {
+			t.Fatalf("expected best-effort RTS(false) de-assertion, got %+v", ev)
+		}
+	})
+
+	t.Run("StopMonitor during pulse deasserts and returns ErrPortBusyInState", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))
+		port := newFakeSerialPort()
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener, WithClock(clk))
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := coord.ResetMonitor(context.Background(), ResetRequest{Port: p, Mode: ResetModeDTR, PulseMS: 500})
+			errCh <- err
+		}()
+		if !clk.WaitForWaiters(1, 2*time.Second) {
+			t.Fatal("expected pulse waiter")
+		}
+		if _, err := coord.StopMonitor(context.Background(), p); err != nil {
+			t.Fatalf("StopMonitor failed: %v", err)
+		}
+		err := <-errCh
+		if !domain.IsCode(err, domain.ErrPortBusyInState) {
+			t.Fatalf("expected ErrPortBusyInState, got %v", err)
+		}
+		ev := port.ModemEvents()
+		if len(ev) != 2 || ev[1] != (modemEvent{line: "DTR", value: false}) {
+			t.Fatalf("expected best-effort DTR(false) de-assertion, got %+v", ev)
+		}
+	})
+
+	t.Run("opening in-flight fast-fail", func(t *testing.T) {
+		openEntered := make(chan struct{})
+		releaseOpen := make(chan struct{})
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) {
+			close(openEntered)
+			<-releaseOpen
+			return newFakeSerialPort(), nil
+		}
+		coord := NewPortCoordinator(opener)
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200})
+			done <- err
+		}()
+		<-openEntered
+		if _, err := coord.ResetMonitor(context.Background(), ResetRequest{Port: p}); !domain.IsCode(err, domain.ErrPortBusyInState) {
+			t.Fatalf("expected ErrPortBusyInState during in-flight StartMonitor, got %v", err)
+		}
+		close(releaseOpen)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCoordinator_ReadMonitorLongPoll(t *testing.T) {
+	p := testPort(9)
+
+	t.Run("validation bounds and regex", func(t *testing.T) {
+		coord := NewPortCoordinator(newFakeSerialOpener())
+		for _, badWait := range []int{-1, MaxWaitMS + 1} {
+			if _, err := coord.ReadMonitor(context.Background(), ReadRequest{Port: p, WaitMS: badWait}); !domain.IsCode(err, domain.ErrValidation) {
+				t.Fatalf("expected ErrValidation for wait_ms=%d, got %v", badWait, err)
+			}
+		}
+		if _, err := coord.ReadMonitor(context.Background(), ReadRequest{Port: p, UntilPattern: strings.Repeat("a", MaxUntilPatternLen+1)}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("expected ErrValidation for oversized until_pattern, got %v", err)
+		}
+		if _, err := coord.ReadMonitor(context.Background(), ReadRequest{Port: p, UntilPattern: "[unclosed"}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("expected ErrValidation for invalid regex, got %v", err)
+		}
+	})
+
+	t.Run("immediate wake on push and timeout with fake clock", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))
+		port := newFakeSerialPort()
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener, WithClock(clk))
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wake immediately when a line arrives.
+		resCh := make(chan struct {
+			res ReadResult
+			err error
+		}, 1)
+		go func() {
+			res, err := coord.ReadMonitor(context.Background(), ReadRequest{Port: p, WaitMS: 2000})
+			resCh <- struct {
+				res ReadResult
+				err error
+			}{res, err}
+		}()
+		if !clk.WaitForWaiters(1, 2*time.Second) {
+			t.Fatal("expected deadline waiter")
+		}
+		port.Push([]byte("hello wake\n"))
+		out := <-resCh
+		if out.err != nil || len(out.res.Entries) != 1 || out.res.Entries[0].Text != "hello wake" || out.res.Matched {
+			t.Fatalf("unexpected wake result: %+v err=%v", out.res, out.err)
+		}
+
+		// Timeout with fake clock returns Matched=false and err=nil.
+		timeoutCh := make(chan struct {
+			res ReadResult
+			err error
+		}, 1)
+		go func() {
+			res, err := coord.ReadMonitor(context.Background(), ReadRequest{
+				Port:         p,
+				Since:        out.res.NextCursor,
+				WaitMS:       300,
+				UntilPattern: "READY",
+			})
+			timeoutCh <- struct {
+				res ReadResult
+				err error
+			}{res, err}
+		}()
+		if !clk.WaitForWaiters(2, 2*time.Second) {
+			t.Fatal("expected timeout waiter")
+		}
+		clk.Advance(300 * time.Millisecond)
+		tOut := <-timeoutCh
+		if tOut.err != nil || tOut.res.Matched || len(tOut.res.Entries) != 0 {
+			t.Fatalf("unexpected timeout result: %+v err=%v", tOut.res, tOut.err)
+		}
+	})
+
+	t.Run("until_pattern across lines and limit saturation", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))
+		port := newFakeSerialPort()
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener, WithClock(clk))
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		port.Push([]byte("l1\nl2\nl3\nREADY: ok\n"))
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && coord.Status(p).Buffer.TotalEntries < 4 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Limit=2 forces page saturation scanning across pages while keeping tail containing READY.
+		res, err := coord.ReadMonitor(context.Background(), ReadRequest{
+			Port:         p,
+			Since:        0,
+			Limit:        2,
+			WaitMS:       1000,
+			UntilPattern: "^READY:",
+		})
+		if err != nil {
+			t.Fatalf("ReadMonitor error = %v", err)
+		}
+		if !res.Matched || len(res.Entries) != 2 || res.Entries[1].Text != "READY: ok" || res.NextCursor != 4 {
+			t.Fatalf("unexpected saturated pattern match: %+v", res)
+		}
+	})
+
+	t.Run("ctx cancel and StopMonitor mid-wait drains partial", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))
+		port := newFakeSerialPort()
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener, WithClock(clk))
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Caller ctx cancel returns ctx.Err() verbatim.
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := coord.ReadMonitor(ctx, ReadRequest{Port: p, WaitMS: 2000})
+			errCh <- err
+		}()
+		if !clk.WaitForWaiters(1, 2*time.Second) {
+			t.Fatal("expected read waiter")
+		}
+		cancel()
+		if err := <-errCh; err != context.Canceled {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		// StopMonitor mid-wait wakes watcher and drains flushed partial line.
+		resCh := make(chan struct {
+			res ReadResult
+			err error
+		}, 1)
+		go func() {
+			res, err := coord.ReadMonitor(context.Background(), ReadRequest{
+				Port:         p,
+				WaitMS:       2000,
+				UntilPattern: "FINAL_PARTIAL",
+			})
+			resCh <- struct {
+				res ReadResult
+				err error
+			}{res, err}
+		}()
+		if !clk.WaitForWaiters(2, 2*time.Second) {
+			t.Fatal("expected second read waiter")
+		}
+		port.Push([]byte("FINAL_PARTIAL"))
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && coord.Status(p).Buffer.TotalBytes < uint64(len("FINAL_PARTIAL")) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, err := coord.StopMonitor(context.Background(), p); err != nil {
+			t.Fatalf("StopMonitor failed: %v", err)
+		}
+		out := <-resCh
+		if out.err != nil || !out.res.Matched || len(out.res.Entries) != 1 || out.res.Entries[0].Text != "FINAL_PARTIAL" {
+			t.Fatalf("expected flushed FINAL_PARTIAL match on stop, got %+v err=%v", out.res, out.err)
+		}
+	})
+
+	t.Run("sustained full-page flood respects deadline and ctx cancel", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC))
+		port := newFakeSerialPort()
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener, WithClock(clk), WithBufferConfig(RingBufferConfig{
+			MaxBytes:   64 * 1024,
+			MaxEntries: 4096,
+		}))
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Grab the port buffer directly to sustain continuous full-page unmatched entries deterministically.
+		key, err := fsguard.NormalizePortKey(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coord.mu.Lock()
+		buf := coord.sessions[key].buf
+		coord.mu.Unlock()
+
+		stopFlood := make(chan struct{})
+		floodDone := make(chan struct{})
+		go func() {
+			defer close(floodDone)
+			line := []byte("flood line\n")
+			for {
+				select {
+				case <-stopFlood:
+					return
+				default:
+					buf.Append(line, clk.Now())
+				}
+			}
+		}()
+		defer func() {
+			close(stopFlood)
+			<-floodDone
+		}()
+
+		// 1. Deadline expiring under sustained full-page saturation must exit promptly with Matched=false.
+		buf.Append(bytes.Repeat([]byte("spam\n"), 200), clk.Now())
+
+		resCh := make(chan struct {
+			res ReadResult
+			err error
+		}, 1)
+		go func() {
+			res, rErr := coord.ReadMonitor(context.Background(), ReadRequest{
+				Port:         p,
+				Since:        0,
+				Limit:        1,
+				WaitMS:       200,
+				UntilPattern: "NEVER_MATCHES",
+			})
+			resCh <- struct {
+				res ReadResult
+				err error
+			}{res, rErr}
+		}()
+		if !clk.WaitForWaiters(1, 2*time.Second) {
+			t.Fatal("expected deadline waiter for flood deadline test")
+		}
+		clk.Advance(200 * time.Millisecond)
+
+		select {
+		case out := <-resCh:
+			if out.err != nil || out.res.Matched || len(out.res.Entries) != 1 {
+				t.Fatalf("unexpected flood deadline result: res=%+v err=%v", out.res, out.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReadMonitor livelocked under sustained full-page flood after deadline expired")
+		}
+
+		// 2. Canceled ctx must exit promptly with context.Canceled despite full-page saturation.
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			_, rErr := coord.ReadMonitor(cancelCtx, ReadRequest{
+				Port:         p,
+				Since:        0,
+				Limit:        1,
+				WaitMS:       5000,
+				UntilPattern: "NEVER_MATCHES",
+			})
+			errCh <- rErr
+		}()
+
+		select {
+		case rErr := <-errCh:
+			if rErr != context.Canceled {
+				t.Fatalf("expected context.Canceled under flood, got %v", rErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReadMonitor livelocked under sustained full-page flood after ctx cancel")
+		}
+	})
 }
