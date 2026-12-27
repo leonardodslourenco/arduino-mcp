@@ -103,10 +103,13 @@ func (c *fakeClock) After(d time.Duration) <-chan time.Time {
 }
 
 type pipeSerialPort struct {
-	mu     sync.Mutex
-	chunks [][]byte
-	closed bool
-	notify chan struct{}
+	mu      sync.Mutex
+	chunks  [][]byte
+	written []byte
+	dtrLog  []bool
+	rtsLog  []bool
+	closed  bool
+	notify  chan struct{}
 }
 
 func newPipeSerialPort(initial ...string) *pipeSerialPort {
@@ -138,6 +141,36 @@ func (p *pipeSerialPort) Read(buf []byte) (int, error) {
 		p.mu.Unlock()
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func (p *pipeSerialPort) Write(data []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, errors.New("port closed")
+	}
+	p.written = append(p.written, data...)
+	return len(data), nil
+}
+
+func (p *pipeSerialPort) SetDTR(dtr bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return errors.New("port closed")
+	}
+	p.dtrLog = append(p.dtrLog, dtr)
+	return nil
+}
+
+func (p *pipeSerialPort) SetRTS(rts bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return errors.New("port closed")
+	}
+	p.rtsLog = append(p.rtsLog, rts)
+	return nil
 }
 
 func (p *pipeSerialPort) Close() error {
@@ -1207,4 +1240,83 @@ func TestSketchCompile_BuildPathLocking(t *testing.T) {
 			t.Fatalf("subsequent compile after cancel failed: %v", err)
 		}
 	})
+}
+
+func TestSerialMonitorWriteResetAndWait_ServiceForwarding(t *testing.T) {
+	h := newTestHarness(t)
+	p := validPort()
+	pipe := newPipeSerialPort("booting\nREADY\n")
+	h.opener.ports[strings.ToUpper(p)] = pipe
+
+	// Validation errors before hitting coordinator.
+	if _, err := h.svc.SerialMonitorWrite(context.Background(), SerialWriteInput{Port: "bad;port", Data: "AT"}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid write port, got %v", err)
+	}
+	if _, err := h.svc.SerialMonitorReset(context.Background(), SerialResetInput{Port: "bad;port"}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid reset port, got %v", err)
+	}
+
+	if _, err := h.svc.SerialMonitorStart(context.Background(), SerialStartInput{Port: p}); err != nil {
+		t.Fatalf("SerialMonitorStart failed: %v", err)
+	}
+
+	// Write forwarding.
+	wOut, err := h.svc.SerialMonitorWrite(context.Background(), SerialWriteInput{
+		Port:       p,
+		Data:       "AT+GMR",
+		LineEnding: serialmon.LineEndingCRLF,
+	})
+	if err != nil {
+		t.Fatalf("SerialMonitorWrite failed: %v", err)
+	}
+	if wOut.BytesWritten != len("AT+GMR\r\n") || wOut.LineEnding != serialmon.LineEndingCRLF {
+		t.Fatalf("unexpected SerialWriteOutput: %+v", wOut)
+	}
+	pipe.mu.Lock()
+	gotWritten := string(pipe.written)
+	pipe.mu.Unlock()
+	if gotWritten != "AT+GMR\r\n" {
+		t.Fatalf("pipe written = %q, want %q", gotWritten, "AT+GMR\r\n")
+	}
+
+	// Reset forwarding.
+	rOut, err := h.svc.SerialMonitorReset(context.Background(), SerialResetInput{
+		Port:    p,
+		Mode:    serialmon.ResetModeESP32,
+		PulseMS: 10,
+	})
+	if err != nil {
+		t.Fatalf("SerialMonitorReset failed: %v", err)
+	}
+	if rOut.Mode != serialmon.ResetModeESP32 || rOut.PulseMS != 10 {
+		t.Fatalf("unexpected SerialResetOutput: %+v", rOut)
+	}
+	pipe.mu.Lock()
+	dtrLen, rtsLen := len(pipe.dtrLog), len(pipe.rtsLog)
+	pipe.mu.Unlock()
+	if dtrLen != 1 || rtsLen != 2 {
+		t.Fatalf("expected 1 DTR and 2 RTS transitions, got dtr=%d rts=%d", dtrLen, rtsLen)
+	}
+
+	// Wait for reader goroutine to buffer initial lines (service test fakeClock.After fires immediately).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.svc.serial.Status(p).Buffer.TotalEntries >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Read with wait_ms and until_pattern forwarding.
+	readOut, err := h.svc.SerialMonitorRead(context.Background(), SerialReadInput{
+		Port:         p,
+		WaitMS:       1000,
+		UntilPattern: "^READY$",
+	})
+	if err != nil {
+		t.Fatalf("SerialMonitorRead failed: %v", err)
+	}
+	if !readOut.Matched || len(readOut.Entries) < 2 {
+		t.Fatalf("expected matched READY entry, got %+v", readOut)
+	}
 }

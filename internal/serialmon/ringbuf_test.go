@@ -2,6 +2,7 @@ package serialmon
 
 import (
 	"bytes"
+	"encoding/json"
 	"math"
 	"strings"
 	"sync"
@@ -291,5 +292,101 @@ func TestRingBuffer_UTF8SplitGuardAndDiagnosticSnapshot(t *testing.T) {
 	}
 	if !bytes.Contains(snap.RawTail, []byte("idle")) {
 		t.Fatalf("expected RawTail to contain 'idle', got %q", snap.RawTail)
+	}
+}
+
+func TestRingBuffer_ReadWithWatchAndNotify(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	rb := NewRingBuffer(RingBufferConfig{
+		MaxBytes:     16,
+		MaxEntries:   16,
+		MaxLineBytes: 16,
+		IdleFlush:    50 * time.Millisecond,
+	})
+
+	assertClosed := func(name string, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatalf("%s: expected watch channel to close", name)
+		}
+	}
+	assertOpen := func(name string, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+			t.Fatalf("%s: expected watch channel to remain open", name)
+		default:
+		}
+	}
+
+	// Zero-lost-wakeup: obtain watchCh atomically before Append.
+	res, w1 := rb.ReadWithWatch(0, 10)
+	resB, w2 := rb.ReadWithWatch(0, 10)
+	if len(res.Entries) != 0 || len(resB.Entries) != 0 {
+		t.Fatalf("expected empty initial read")
+	}
+	assertOpen("before Append", w1)
+	rb.Append([]byte("hi\n"), t0)
+	assertClosed("Append waiter 1", w1)
+	assertClosed("Append waiter 2", w2)
+
+	// FlushIfIdle wakes watcher.
+	_, wIdle := rb.ReadWithWatch(1, 10)
+	rb.Append([]byte("part"), t0.Add(10*time.Millisecond))
+	assertOpen("partial before idle", wIdle)
+	if !rb.FlushIfIdle(t0.Add(60 * time.Millisecond)) {
+		t.Fatalf("expected FlushIfIdle to flush")
+	}
+	assertClosed("FlushIfIdle", wIdle)
+
+	// FlushPartial wakes watcher.
+	_, wPart := rb.ReadWithWatch(2, 10)
+	rb.Append([]byte("tail"), t0.Add(70*time.Millisecond))
+	assertOpen("partial before FlushPartial", wPart)
+	if !rb.FlushPartial(t0.Add(75 * time.Millisecond)) {
+		t.Fatalf("expected FlushPartial to flush")
+	}
+	assertClosed("FlushPartial", wPart)
+
+	// Oversized-entry drop wakes watcher.
+	rbBig := NewRingBuffer(RingBufferConfig{MaxBytes: 4, MaxEntries: 8, MaxLineBytes: 4})
+	_, wDrop := rbBig.ReadWithWatch(0, 10)
+	rbBig.mu.Lock()
+	rbBig.emitLineLocked("12345", false, t0)
+	rbBig.mu.Unlock()
+	assertClosed("oversized drop", wDrop)
+	if rbBig.Stats().DroppedEntries != 1 {
+		t.Fatalf("expected DroppedEntries=1, got %d", rbBig.Stats().DroppedEntries)
+	}
+
+	// Reset wakes watcher.
+	_, wReset := rb.ReadWithWatch(3, 10)
+	assertOpen("before Reset", wReset)
+	rb.Reset()
+	assertClosed("Reset", wReset)
+
+	// Explicit Notify wakes watcher.
+	_, wNotify := rb.ReadWithWatch(0, 10)
+	assertOpen("before Notify", wNotify)
+	rb.Notify()
+	assertClosed("Notify", wNotify)
+}
+
+func TestRingBuffer_MatchedJSONSerialization(t *testing.T) {
+	rawFalse, err := json.Marshal(ReadResult{Matched: false})
+	if err != nil {
+		t.Fatalf("marshal false: %v", err)
+	}
+	if !strings.Contains(string(rawFalse), `"matched":false`) {
+		t.Fatalf("expected explicit \"matched\":false in JSON, got %s", rawFalse)
+	}
+	rawTrue, err := json.Marshal(ReadResult{Matched: true})
+	if err != nil {
+		t.Fatalf("marshal true: %v", err)
+	}
+	if !strings.Contains(string(rawTrue), `"matched":true`) {
+		t.Fatalf("expected \"matched\":true in JSON, got %s", rawTrue)
 	}
 }
