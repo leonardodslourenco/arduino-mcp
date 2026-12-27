@@ -71,3 +71,7 @@ func isNotDirErr(err error) bool {
 func dedupeKey(canonicalPath string) string {
 	return canonicalPath
 }
+
+func isAbsInput(rawPath string) bool {
+	return strings.HasPrefix(rawPath, "/")
+}

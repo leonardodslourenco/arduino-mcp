@@ -9,6 +9,7 @@ import (
 
 	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
+	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
 )
 
 func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
@@ -275,5 +276,89 @@ func TestResolveVersion(t *testing.T) {
 
 	if got := resolveVersion(appVersion, debug.ReadBuildInfo); strings.TrimSpace(got) == "" {
 		t.Fatalf("resolveVersion(appVersion, debug.ReadBuildInfo) returned empty string")
+	}
+}
+
+func TestLoadConfigWithFlags_WorkspacePrecedence(t *testing.T) {
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+	cwd := t.TempDir()
+	sep := string(os.PathListSeparator)
+
+	// 1. No flag, no env -> cwd (unpinned).
+	cfgCWD, err := loadConfigWithFlags(
+		func(string) string { return "" },
+		func() (string, error) { return cwd, nil },
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("cwd config error: %v", err)
+	}
+	if cfgCWD.WorkspaceSource != fsguard.WorkspaceSourceCWD || cfgCWD.WorkspacePinned || cfgCWD.Workspace != cwd || len(cfgCWD.Workspaces) != 1 {
+		t.Fatalf("unexpected cwd config: %+v", cfgCWD)
+	}
+
+	// 2. ARDUINO_MCP_WORKSPACE with SplitList -> env (pinned).
+	envVal := sep + ws1 + sep + "  " + sep + ws2 + sep
+	cfgEnv, err := loadConfigWithFlags(
+		func(k string) string {
+			if k == "ARDUINO_MCP_WORKSPACE" {
+				return envVal
+			}
+			return ""
+		},
+		func() (string, error) { return cwd, nil },
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("env config error: %v", err)
+	}
+	if cfgEnv.WorkspaceSource != fsguard.WorkspaceSourceEnv || !cfgEnv.WorkspacePinned || cfgEnv.Workspace != ws1 || len(cfgEnv.Workspaces) != 2 || cfgEnv.Workspaces[1] != ws2 {
+		t.Fatalf("unexpected env config: %+v", cfgEnv)
+	}
+
+	// 3. Explicit --workspace flags override env -> flag (pinned).
+	cfgFlag, err := loadConfigWithFlags(
+		func(k string) string {
+			if k == "ARDUINO_MCP_WORKSPACE" {
+				return envVal
+			}
+			return ""
+		},
+		func() (string, error) { return cwd, nil },
+		nil,
+		[]string{ws2, ws1},
+	)
+	if err != nil {
+		t.Fatalf("flag config error: %v", err)
+	}
+	if cfgFlag.WorkspaceSource != fsguard.WorkspaceSourceFlag || !cfgFlag.WorkspacePinned || cfgFlag.Workspace != ws2 || len(cfgFlag.Workspaces) != 2 || cfgFlag.Workspaces[1] != ws1 {
+		t.Fatalf("unexpected flag config: %+v", cfgFlag)
+	}
+
+	// 4. Blank --workspace flag fails with ErrValidation.
+	if _, err := loadConfigWithFlags(func(string) string { return "" }, func() (string, error) { return cwd, nil }, nil, []string{"  "}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("blank flag config = %v, want ErrValidation", err)
+	}
+
+	// 5. Separator-only ARDUINO_MCP_WORKSPACE falls back to cwd (unpinned).
+	cfgSepOnly, err := loadConfigWithFlags(
+		func(k string) string {
+			if k == "ARDUINO_MCP_WORKSPACE" {
+				return sep + " " + sep
+			}
+			return ""
+		},
+		func() (string, error) { return cwd, nil },
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("sep-only env config error: %v", err)
+	}
+	if cfgSepOnly.WorkspaceSource != fsguard.WorkspaceSourceCWD || cfgSepOnly.WorkspacePinned || cfgSepOnly.Workspace != cwd {
+		t.Fatalf("unexpected sep-only env config: %+v", cfgSepOnly)
 	}
 }

@@ -98,14 +98,14 @@ type ComputeRequest struct {
 
 // Reporter computes, persists, and reads Flash/RAM memory snapshots safely.
 type Reporter struct {
-	workspace  *fsguard.WorkspaceGuard
+	workspace  fsguard.WorkspaceResolver
 	extraRoots []*fsguard.ReadOnlyRootGuard
 	clock      domain.Clock
 	config     Config
 }
 
 // NewReporter creates a Reporter bound to workspace and optional read-only extraRoots.
-func NewReporter(workspace *fsguard.WorkspaceGuard, extraRoots []*fsguard.ReadOnlyRootGuard, clock domain.Clock, cfg Config) (*Reporter, error) {
+func NewReporter(workspace fsguard.WorkspaceResolver, extraRoots []*fsguard.ReadOnlyRootGuard, clock domain.Clock, cfg Config) (*Reporter, error) {
 	normCfg, err := NormalizeConfig(cfg)
 	if err != nil {
 		return nil, err

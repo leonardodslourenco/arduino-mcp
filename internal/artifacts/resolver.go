@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -158,14 +159,14 @@ func WithMaxSourceFiles(n int) ResolverOption {
 // Resolver implements ElfArtifactResolver with workspace confinement and optional
 // read-only external build roots.
 type Resolver struct {
-	workspace      *fsguard.WorkspaceGuard
+	workspace      fsguard.WorkspaceResolver
 	extraRoots     []*fsguard.ReadOnlyRootGuard
 	clock          domain.Clock
 	maxSourceFiles int
 }
 
 // NewResolver constructs a Resolver bound to workspace and optional read-only extraRoots.
-func NewResolver(workspace *fsguard.WorkspaceGuard, extraRoots []*fsguard.ReadOnlyRootGuard, clock domain.Clock, opts ...ResolverOption) *Resolver {
+func NewResolver(workspace fsguard.WorkspaceResolver, extraRoots []*fsguard.ReadOnlyRootGuard, clock domain.Clock, opts ...ResolverOption) *Resolver {
 	if clock == nil {
 		clock = domain.RealClock{}
 	}
@@ -213,25 +214,45 @@ func (r *Resolver) RecordManifest(ctx context.Context, req RecordManifestRequest
 	if err != nil {
 		return nil, err
 	}
-
-	buildInput := req.BuildPath
-	if buildInput == "" {
-		buildInput, err = fsguard.DefaultBuildPath(r.workspace, sketchAbs)
-		if err != nil {
-			return nil, err
-		}
-	}
-	buildAbs, err := r.workspace.Resolve(buildInput, fsguard.ResolveOpts{
-		MustExist: true,
-		MustBeDir: true,
-	})
+	sketchOwner, err := r.workspace.OwningGuard(sketchAbs)
 	if err != nil {
 		return nil, err
 	}
 
+	var (
+		buildAbs   string
+		buildOwner *fsguard.WorkspaceGuard
+	)
+	if req.BuildPath == "" {
+		defaultBuild, defErr := fsguard.DefaultBuildPath(sketchOwner, sketchAbs)
+		if defErr != nil {
+			return nil, defErr
+		}
+		buildAbs, err = sketchOwner.Resolve(defaultBuild, fsguard.ResolveOpts{
+			MustExist: true,
+			MustBeDir: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		buildOwner = sketchOwner
+	} else {
+		buildAbs, err = r.workspace.Resolve(req.BuildPath, fsguard.ResolveOpts{
+			MustExist: true,
+			MustBeDir: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		buildOwner, err = r.workspace.OwningGuard(buildAbs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var elfAbs string
 	if req.ELFPath != "" {
-		elfAbs, err = r.workspace.Resolve(req.ELFPath, fsguard.ResolveOpts{})
+		elfAbs, err = buildOwner.Resolve(req.ELFPath, fsguard.ResolveOpts{})
 		if err != nil {
 			return nil, err
 		}
@@ -239,10 +260,14 @@ func (r *Resolver) RecordManifest(ctx context.Context, req RecordManifestRequest
 			return nil, err
 		}
 	} else {
-		elfAbs, err = discoverELF(r.workspace, buildAbs, filepath.Base(sketchAbs))
+		elfAbs, err = discoverELF(buildOwner, buildAbs, filepath.Base(sketchAbs))
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	if _, err := buildOwner.Rel(elfAbs); err != nil {
+		return nil, err
 	}
 
 	elfDigest, elfSize, _, err := validateAndHashELF(elfAbs)
@@ -250,12 +275,12 @@ func (r *Resolver) RecordManifest(ctx context.Context, req RecordManifestRequest
 		return nil, err
 	}
 
-	sources, err := scanSketchSources(ctx, r.workspace, sketchAbs, r.maxSourceFiles, true)
+	sources, err := scanSketchSources(ctx, sketchOwner, sketchAbs, r.maxSourceFiles, true)
 	if err != nil {
 		return nil, err
 	}
 
-	sketchRel, err := r.workspace.Rel(sketchAbs)
+	sketchRel, err := sketchOwner.Rel(sketchAbs)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +301,7 @@ func (r *Resolver) RecordManifest(ctx context.Context, req RecordManifestRequest
 		Sources:       sources,
 	}
 
-	if _, err := r.workspace.Rel(buildAbs); err != nil {
+	if _, err := buildOwner.Rel(buildAbs); err != nil {
 		return nil, err
 	}
 	expected := filepath.Join(buildAbs, ManifestFilename)
@@ -316,6 +341,10 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 	if err != nil {
 		return nil, err
 	}
+	sketchOwner, err := r.workspace.OwningGuard(sketchAbs)
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		buildAbs   string
@@ -325,13 +354,6 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 	)
 
 	if req.ELFPath != "" {
-		elfAbs, elfGuard, err = r.resolveReadPath(req.ELFPath, fsguard.ResolveOpts{}, false)
-		if err != nil {
-			return nil, err
-		}
-		if err := verifyELFRegularFile(elfAbs); err != nil {
-			return nil, err
-		}
 		if req.BuildPath != "" {
 			buildAbs, buildGuard, err = r.resolveReadPath(req.BuildPath, fsguard.ResolveOpts{
 				MustExist: true,
@@ -340,7 +362,15 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 			if err != nil {
 				return nil, err
 			}
+			elfAbs, elfGuard, err = r.resolveExplicitELF(req.ELFPath, buildGuard)
+			if err != nil {
+				return nil, err
+			}
 		} else {
+			elfAbs, elfGuard, err = r.resolveExplicitELF(req.ELFPath, sketchOwner)
+			if err != nil {
+				return nil, err
+			}
 			buildGuard = elfGuard
 			buildAbs, err = buildGuard.Resolve(filepath.Dir(elfAbs), fsguard.ResolveOpts{
 				MustExist: true,
@@ -350,6 +380,9 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 			if err != nil {
 				return nil, err
 			}
+		}
+		if err := verifyELFRegularFile(elfAbs); err != nil {
+			return nil, err
 		}
 	} else {
 		if req.BuildPath != "" {
@@ -361,7 +394,7 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 				return nil, err
 			}
 		} else {
-			defaultBuild, defErr := fsguard.DefaultBuildPath(r.workspace, sketchAbs)
+			defaultBuild, defErr := fsguard.DefaultBuildPath(sketchOwner, sketchAbs)
 			if defErr != nil {
 				return nil, defErr
 			}
@@ -372,14 +405,14 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 					"Run sketch_compile first or provide an explicit build_path / elf_path.",
 				)
 			}
-			buildAbs, err = r.workspace.Resolve(defaultBuild, fsguard.ResolveOpts{
+			buildAbs, err = sketchOwner.Resolve(defaultBuild, fsguard.ResolveOpts{
 				MustExist: true,
 				MustBeDir: true,
 			})
 			if err != nil {
 				return nil, err
 			}
-			buildGuard = r.workspace
+			buildGuard = sketchOwner
 		}
 
 		elfAbs, err = discoverELF(buildGuard, buildAbs, filepath.Base(sketchAbs))
@@ -410,7 +443,7 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 	}
 
 	if !found {
-		currentSources, scanErr := scanSketchSources(ctx, r.workspace, sketchAbs, r.maxSourceFiles, false)
+		currentSources, scanErr := scanSketchSources(ctx, sketchOwner, sketchAbs, r.maxSourceFiles, false)
 		if scanErr != nil {
 			return nil, scanErr
 		}
@@ -443,7 +476,7 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 		return res, nil
 	}
 
-	currentSources, err := scanSketchSources(ctx, r.workspace, sketchAbs, r.maxSourceFiles, true)
+	currentSources, err := scanSketchSources(ctx, sketchOwner, sketchAbs, r.maxSourceFiles, true)
 	if err != nil {
 		return nil, err
 	}
@@ -461,10 +494,31 @@ func (r *Resolver) Resolve(ctx context.Context, req ResolveELFRequest) (*ELFReso
 	return res, nil
 }
 
+func (r *Resolver) resolveExplicitELF(rawELFPath string, preferredGuard fsguard.PathGuard) (string, fsguard.PathGuard, error) {
+	if preferredGuard != nil {
+		if resolved, err := preferredGuard.Resolve(rawELFPath, fsguard.ResolveOpts{}); err == nil {
+			return resolved, preferredGuard, nil
+		} else if domain.IsCode(err, domain.ErrWorkspaceEscape) {
+			// Block symlinks or traversals that originate inside preferredGuard (including
+			// through symlinked/aliased parent directories) and escape to another root.
+			if isOwnedByPreferredGuard(preferredGuard, rawELFPath) {
+				return "", nil, err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", nil, err
+		}
+	}
+	return r.resolveReadPath(rawELFPath, fsguard.ResolveOpts{}, false)
+}
+
 func (r *Resolver) resolveReadPath(rawPath string, opts fsguard.ResolveOpts, allowExtraRootSelf bool) (string, fsguard.PathGuard, error) {
 	wsResolved, wsErr := r.workspace.Resolve(rawPath, opts)
 	if wsErr == nil {
-		return wsResolved, r.workspace, nil
+		owner, ownerErr := r.workspace.OwningGuard(wsResolved)
+		if ownerErr != nil {
+			return "", nil, ownerErr
+		}
+		return wsResolved, owner, nil
 	}
 	if !domain.IsCode(wsErr, domain.ErrWorkspaceEscape) {
 		return "", nil, wsErr
@@ -484,6 +538,60 @@ func (r *Resolver) resolveReadPath(rawPath string, opts fsguard.ResolveOpts, all
 		}
 	}
 	return "", nil, wsErr
+}
+
+func isOwnedByPreferredGuard(preferredGuard fsguard.PathGuard, rawPath string) bool {
+	if !filepath.IsAbs(rawPath) {
+		return true
+	}
+	if containsDotDotSegment(rawPath) {
+		return true
+	}
+	if isLexicallyWithin(preferredGuard.Root(), rawPath) {
+		return true
+	}
+	dir := filepath.Dir(filepath.Clean(rawPath))
+	for {
+		if _, err := preferredGuard.Resolve(dir, fsguard.ResolveOpts{AllowRoot: true}); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
+
+func containsDotDotSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isLexicallyWithin(root, target string) bool {
+	if !filepath.IsAbs(target) {
+		return false
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		cleanRoot = strings.ToLower(cleanRoot)
+		cleanTarget = strings.ToLower(cleanTarget)
+	}
+	if cleanRoot == cleanTarget {
+		return true
+	}
+	prefix := cleanRoot
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
+	return strings.HasPrefix(cleanTarget, prefix)
 }
 
 func discoverELF(guard fsguard.PathGuard, buildAbs, sketchName string) (string, error) {

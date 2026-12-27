@@ -115,13 +115,61 @@ func TestDispatch_HelpVersionAndErrors(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			code := dispatch(args, &stdout, &stderr, cliDeps{
 				version: "1.2.3",
-				serveFn: func() error {
+				serveFn: func(wsFlags []string) error {
 					called = true
+					if len(wsFlags) != 0 {
+						t.Errorf("dispatch(%v) wsFlags = %v, want empty", args, wsFlags)
+					}
 					return nil
 				},
 			})
 			if code != 0 || !called {
 				t.Fatalf("dispatch(%v) code=%d called=%v, want 0/true", args, code, called)
+			}
+		}
+	})
+
+	t.Run("default stdio and serve accept repeatable --workspace flags", func(t *testing.T) {
+		cases := [][]string{
+			{"--workspace", "/a", "--workspace=/b"},
+			{"-workspace", "/a", "-workspace=/b"},
+			{"serve", "--workspace", "/a", "--workspace", "/b"},
+		}
+		for _, args := range cases {
+			var got []string
+			var stdout, stderr bytes.Buffer
+			code := dispatch(args, &stdout, &stderr, cliDeps{
+				version: "1.2.3",
+				serveFn: func(wsFlags []string) error {
+					got = wsFlags
+					return nil
+				},
+			})
+			if code != 0 {
+				t.Fatalf("dispatch(%v) code = %d, stderr=%q", args, code, stderr.String())
+			}
+			if strings.Join(got, "|") != "/a|/b" {
+				t.Fatalf("dispatch(%v) wsFlags = %v, want [/a /b]", args, got)
+			}
+		}
+	})
+
+	t.Run("serve and default stdio reject empty --workspace, unknown flags, and extra args with exit 2", func(t *testing.T) {
+		cases := [][]string{
+			{"--workspace", ""},
+			{"--workspace", "   "},
+			{"--workspace="},
+			{"--workspace", "/a", "--unknown"},
+			{"--workspace", "/a", "extra"},
+			{"serve", "--workspace", ""},
+			{"serve", "--bogus"},
+			{"serve", "--workspace", "/a", "extra"},
+		}
+		for _, args := range cases {
+			var stdout, stderr bytes.Buffer
+			code := dispatch(args, &stdout, &stderr, cliDeps{version: "1.2.3"})
+			if code != 2 {
+				t.Fatalf("dispatch(%v) code = %d, want 2 (stderr=%q)", args, code, stderr.String())
 			}
 		}
 	})
@@ -266,12 +314,77 @@ func TestDoctorCommand_TextAndJSON(t *testing.T) {
 	})
 
 	t.Run("rejects unknown flag and extra args with exit 2", func(t *testing.T) {
-		for _, args := range [][]string{{"doctor", "--bogus"}, {"doctor", "extra"}} {
+		for _, args := range [][]string{{"doctor", "--bogus"}, {"doctor", "extra"}, {"doctor", "--workspace", ""}, {"doctor", "--workspace", "  "}} {
 			var stdout, stderr bytes.Buffer
 			code := dispatch(args, &stdout, &stderr, cliDeps{})
 			if code != 2 {
 				t.Fatalf("dispatch(%v) code = %d, want 2", args, code)
 			}
+		}
+	})
+
+	t.Run("multi-root doctor --json and text output show workspace_roots and workspace_source", func(t *testing.T) {
+		ws1 := t.TempDir()
+		ws2 := t.TempDir()
+		var gotCfg config
+		multiEnv := &service.EnvironmentCheckOutput{
+			OK:              true,
+			CLIBinary:       "arduino-cli",
+			CLIVersion:      "1.6.1",
+			WorkspaceRoot:   ws1,
+			WorkspaceRoots:  []string{ws1, ws2},
+			WorkspaceSource: "flag",
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := dispatch([]string{"doctor", "--json", "--workspace", ws1, "--workspace", ws2}, &stdout, &stderr, cliDeps{
+			getenv: func(k string) string {
+				if k == "ARDUINO_MCP_WORKSPACE" {
+					return filepath.Join(ws1, "env-ignored")
+				}
+				return ""
+			},
+			getwd: func() (string, error) { return ws1, nil },
+			discoverCLI: func(string) arduino.CLIDiscoveryResult {
+				return arduino.CLIDiscoveryResult{Path: "arduino-cli", Source: arduino.CLISourceDefault}
+			},
+			buildDoctor: func(cfg config) (doctorRunner, func(), error) {
+				gotCfg = cfg
+				return &stubDoctorRunner{envOut: multiEnv}, func() {}, nil
+			},
+		})
+		if code != 0 {
+			t.Fatalf("doctor multi-root json code = %d, stderr=%q", code, stderr.String())
+		}
+		if gotCfg.WorkspaceSource != "flag" || !gotCfg.WorkspacePinned || len(gotCfg.Workspaces) != 2 || gotCfg.Workspaces[0] != ws1 || gotCfg.Workspaces[1] != ws2 {
+			t.Fatalf("unexpected gotCfg: %+v", gotCfg)
+		}
+		var rep doctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if rep.WorkspaceSource != "flag" || len(rep.WorkspaceRoots) != 2 || rep.WorkspaceRoots[0] != ws1 || rep.WorkspaceRoots[1] != ws2 {
+			t.Fatalf("unexpected doctorReport: %+v", rep)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = dispatch([]string{"doctor", "--workspace", ws1, "--workspace", ws2}, &stdout, &stderr, cliDeps{
+			getenv: func(string) string { return "" },
+			getwd:  func() (string, error) { return ws1, nil },
+			discoverCLI: func(string) arduino.CLIDiscoveryResult {
+				return arduino.CLIDiscoveryResult{Path: "arduino-cli", Source: arduino.CLISourceDefault}
+			},
+			buildDoctor: func(cfg config) (doctorRunner, func(), error) {
+				return &stubDoctorRunner{envOut: multiEnv}, func() {}, nil
+			},
+		})
+		if code != 0 {
+			t.Fatalf("doctor multi-root text code = %d, stderr=%q", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "(source: flag)") || !strings.Contains(out, ws2) {
+			t.Fatalf("text output missing workspace source or second root:\n%s", out)
 		}
 	})
 }

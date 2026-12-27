@@ -36,6 +36,41 @@ type mcpServerEntry struct {
 	Env     map[string]string `json:"env,omitempty"`
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return errors.New("value must not be empty")
+	}
+	*s = append(*s, trimmed)
+	return nil
+}
+
+func isWorkspaceFlagArg(arg string) bool {
+	return arg == "--workspace" || arg == "-workspace" ||
+		strings.HasPrefix(arg, "--workspace=") || strings.HasPrefix(arg, "-workspace=")
+}
+
+func parseServeArgs(args []string, stderr io.Writer) ([]string, error) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var wsFlags stringSliceFlag
+	fs.Var(&wsFlags, "workspace", "workspace root directory (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "arduino-mcp serve: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return nil, errors.New("unexpected arguments")
+	}
+	return []string(wsFlags), nil
+}
+
 type cliDeps struct {
 	version     string
 	goos        string
@@ -46,7 +81,7 @@ type cliDeps struct {
 	statFn      func(string) (os.FileInfo, error)
 	discoverCLI func(string) arduino.CLIDiscoveryResult
 	buildDoctor func(cfg config) (doctorRunner, func(), error)
-	serveFn     func() error
+	serveFn     func(workspaceFlags []string) error
 }
 
 func (d cliDeps) withDefaults() cliDeps {
@@ -79,7 +114,7 @@ func (d cliDeps) withDefaults() cliDeps {
 
 func defaultBuildDoctor(cfg config) (doctorRunner, func(), error) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: cfg.SlogLevel}))
-	svc, cleanup, err := initDoctorService(cfg, logger)
+	svc, _, cleanup, err := initDoctorService(cfg, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -90,16 +125,17 @@ func dispatch(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	deps = deps.withDefaults()
 
 	if len(args) == 0 {
-		return runServeExit(stderr, deps)
+		return runServeExit(nil, stderr, deps)
 	}
 
 	switch args[0] {
 	case "serve":
-		if len(args) > 1 {
-			fmt.Fprintf(stderr, "arduino-mcp serve: unexpected arguments: %s\nRun 'arduino-mcp --help' for usage.\n", strings.Join(args[1:], " "))
+		wsFlags, err := parseServeArgs(args[1:], stderr)
+		if err != nil {
+			fmt.Fprintln(stderr, "Run 'arduino-mcp --help' for usage.")
 			return 2
 		}
-		return runServeExit(stderr, deps)
+		return runServeExit(wsFlags, stderr, deps)
 	case "--version", "-v", "version":
 		if len(args) > 1 {
 			fmt.Fprintf(stderr, "arduino-mcp version: unexpected arguments: %s\nRun 'arduino-mcp --help' for usage.\n", strings.Join(args[1:], " "))
@@ -115,6 +151,14 @@ func dispatch(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	case "init":
 		return runInit(args[1:], stdout, stderr, deps)
 	default:
+		if isWorkspaceFlagArg(args[0]) {
+			wsFlags, err := parseServeArgs(args, stderr)
+			if err != nil {
+				fmt.Fprintln(stderr, "Run 'arduino-mcp --help' for usage.")
+				return 2
+			}
+			return runServeExit(wsFlags, stderr, deps)
+		}
 		if strings.HasPrefix(args[0], "-") {
 			fmt.Fprintf(stderr, "arduino-mcp: unknown flag %q\nRun 'arduino-mcp --help' for usage.\n", args[0])
 		} else {
@@ -124,12 +168,12 @@ func dispatch(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	}
 }
 
-func runServeExit(stderr io.Writer, deps cliDeps) int {
+func runServeExit(workspaceFlags []string, stderr io.Writer, deps cliDeps) int {
 	if deps.serveFn == nil {
 		fmt.Fprintln(stderr, "arduino-mcp fatal error: serve handler is not configured")
 		return 1
 	}
-	if err := deps.serveFn(); err != nil {
+	if err := deps.serveFn(workspaceFlags); err != nil {
 		fmt.Fprintf(stderr, "arduino-mcp fatal error: %v\n", err)
 		return 1
 	}
@@ -154,8 +198,12 @@ Flags (global):
   -v, --version   Print version
 
 Subcommand flags:
+  serve (and default stdio mode):
+    --workspace   Pin workspace root directory (repeatable; overrides env and MCP roots)
+
   doctor:
     --json        Output structured JSON report
+    --workspace   Pin workspace root directory (repeatable)
 
   init:
     --client      Target client: antigravity, claude, cursor, generic (default: generic)
@@ -163,7 +211,7 @@ Subcommand flags:
     --write       Atomically merge into the client's config file (not valid for generic)
 
 Environment variables:
-  ARDUINO_MCP_WORKSPACE          Sketch workspace root (default: current directory)
+  ARDUINO_MCP_WORKSPACE          Sketch workspace root(s), OS path-list separated (default: MCP roots or cwd)
   ARDUINO_MCP_EXTRA_BUILD_ROOTS  Extra read-only build roots (OS path-list separated)
   ARDUINO_MCP_CLI_PATH           Explicit path to arduino-cli binary
   ARDUINO_MCP_LOG_LEVEL          Log level: debug, info, warn, error (default: info)
@@ -176,6 +224,8 @@ func runDoctor(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output structured JSON report")
+	var wsFlags stringSliceFlag
+	fs.Var(&wsFlags, "workspace", "workspace root directory (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintln(stderr, "Run 'arduino-mcp --help' for usage.")
 		return 2
@@ -185,14 +235,14 @@ func runDoctor(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		return 2
 	}
 
-	cfg, err := loadConfigWithDiscover(deps.getenv, deps.getwd, deps.discoverCLI)
+	cfg, err := loadConfigWithFlags(deps.getenv, deps.getwd, deps.discoverCLI, []string(wsFlags))
 	if err != nil {
-		return writeDoctorFatal(*jsonOut, "", err, stdout, stderr)
+		return writeDoctorFatal(*jsonOut, nil, "", err, stdout, stderr)
 	}
 
 	runner, cleanup, err := deps.buildDoctor(cfg)
 	if err != nil {
-		return writeDoctorFatal(*jsonOut, cfg.Workspace, err, stdout, stderr)
+		return writeDoctorFatal(*jsonOut, cfg.Workspaces, string(cfg.WorkspaceSource), err, stdout, stderr)
 	}
 	if cleanup != nil {
 		defer cleanup()
@@ -203,14 +253,16 @@ func runDoctor(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 
 	envOut, envErr := runner.DoctorEnvironmentCheck(ctx, service.EnvironmentCheckInput{})
 	if envErr != nil {
-		return writeDoctorFatal(*jsonOut, cfg.Workspace, envErr, stdout, stderr)
+		return writeDoctorFatal(*jsonOut, cfg.Workspaces, string(cfg.WorkspaceSource), envErr, stdout, stderr)
 	}
 	if envOut == nil {
 		envOut = &service.EnvironmentCheckOutput{
-			OK:            false,
-			CLIBinary:     cfg.CLIBinary,
-			WorkspaceRoot: cfg.Workspace,
-			Issues:        []string{"environment check returned no result"},
+			OK:              false,
+			CLIBinary:       cfg.CLIBinary,
+			WorkspaceRoot:   cfg.Workspace,
+			WorkspaceRoots:  cfg.Workspaces,
+			WorkspaceSource: string(cfg.WorkspaceSource),
+			Issues:          []string{"environment check returned no result"},
 		}
 	}
 
@@ -242,13 +294,19 @@ func runDoctor(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	return 1
 }
 
-func writeDoctorFatal(jsonMode bool, workspace string, err error, stdout, stderr io.Writer) int {
+func writeDoctorFatal(jsonMode bool, workspaces []string, source string, err error, stdout, stderr io.Writer) int {
 	if jsonMode {
+		primary := ""
+		if len(workspaces) > 0 {
+			primary = workspaces[0]
+		}
 		rep := doctorReport{
 			EnvironmentCheckOutput: &service.EnvironmentCheckOutput{
-				OK:            false,
-				WorkspaceRoot: workspace,
-				Issues:        []string{err.Error()},
+				OK:              false,
+				WorkspaceRoot:   primary,
+				WorkspaceRoots:  workspaces,
+				WorkspaceSource: source,
+				Issues:          []string{err.Error()},
 			},
 			Ports: []service.EnrichedPort{},
 		}
@@ -286,7 +344,16 @@ func formatDoctorText(w io.Writer, rep doctorReport) {
 		fmt.Fprintln(w, "[INFO] data_dir: (not reported)")
 	}
 
-	fmt.Fprintf(w, "[OK]   workspace: %s\n", rep.WorkspaceRoot)
+	wsLine := rep.WorkspaceRoot
+	if rep.WorkspaceSource != "" {
+		wsLine += fmt.Sprintf(" (source: %s)", rep.WorkspaceSource)
+	}
+	fmt.Fprintf(w, "[OK]   workspace: %s\n", wsLine)
+	if len(rep.WorkspaceRoots) > 1 {
+		for _, root := range rep.WorkspaceRoots[1:] {
+			fmt.Fprintf(w, "[OK]   workspace_root: %s\n", root)
+		}
+	}
 	for _, root := range rep.ExtraBuildRoots {
 		fmt.Fprintf(w, "[OK]   extra_build_root: %s\n", root)
 	}

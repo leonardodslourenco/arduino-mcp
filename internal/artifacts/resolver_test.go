@@ -728,3 +728,212 @@ func TestResolver_RootSketchDirAllowedWhileBuildPathRootRejected(t *testing.T) {
 		t.Fatalf("RecordManifest(BuildPath='.') error = %v, want ErrValidation", err)
 	}
 }
+
+func TestResolver_MultiRootWorkspaceSet(t *testing.T) {
+	r1 := t.TempDir()
+	r2 := t.TempDir()
+	sketchInR2 := filepath.Join(r2, "sensor")
+	if err := os.MkdirAll(sketchInR2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sketchInR2, "sensor.ino"), []byte("void setup(){}\nvoid loop(){}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsSet, err := fsguard.NewWorkspaceSet([]string{r1, r2}, fsguard.WorkspaceSourceFlag, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultBuild, err := fsguard.DefaultBuildPath(wsSet, sketchInR2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFakeELF(t, filepath.Join(defaultBuild, "sensor.ino.elf"), "sensor-elf-r2")
+
+	resolver := artifacts.NewResolver(wsSet, nil, domain.RealClock{})
+	manifest, err := resolver.RecordManifest(context.Background(), artifacts.RecordManifestRequest{
+		SketchDir: sketchInR2,
+		FQBN:      "esp32:esp32:esp32",
+	})
+	if err != nil {
+		t.Fatalf("RecordManifest(sketchInR2) failed: %v", err)
+	}
+	if manifest.SketchRelPath != "sensor" {
+		t.Fatalf("SketchRelPath = %q, want sensor", manifest.SketchRelPath)
+	}
+
+	res, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
+		SketchDir: "sensor",
+		FQBN:      "esp32:esp32:esp32",
+	})
+	if err != nil {
+		t.Fatalf("Resolve(relative 'sensor' in r2) failed: %v", err)
+	}
+	if res.Freshness != artifacts.FreshnessFresh || res.BuildPath != defaultBuild {
+		t.Fatalf("unexpected resolution: %+v", res)
+	}
+}
+
+func TestResolver_MultiRootRejectsCrossRootSymlinkELF(t *testing.T) {
+	r1 := t.TempDir()
+	r2 := t.TempDir()
+
+	otherELF := filepath.Join(r1, "other", "app.ino.elf")
+	writeFakeELF(t, otherELF, "secret-r1-elf")
+
+	sketchInR2 := filepath.Join(r2, "app")
+	if err := os.MkdirAll(sketchInR2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sketchInR2, "app.ino"), []byte("void setup(){}\nvoid loop(){}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	buildInR2 := filepath.Join(r2, "build")
+	if err := os.MkdirAll(buildInR2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symlinkELF := filepath.Join(buildInR2, "app.ino.elf")
+	if err := os.Symlink(otherELF, symlinkELF); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+
+	wsSet, err := fsguard.NewWorkspaceSet([]string{r1, r2}, fsguard.WorkspaceSourceFlag, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := artifacts.NewResolver(wsSet, nil, domain.RealClock{})
+
+	// RecordManifest discovery must reject cross-root symlink ELF.
+	if _, err := resolver.RecordManifest(context.Background(), artifacts.RecordManifestRequest{
+		SketchDir: sketchInR2,
+		BuildPath: buildInR2,
+		FQBN:      "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("RecordManifest(discovery) = %v, want ErrWorkspaceEscape", err)
+	}
+
+	// RecordManifest explicit ELFPath must reject cross-root symlink ELF.
+	if _, err := resolver.RecordManifest(context.Background(), artifacts.RecordManifestRequest{
+		SketchDir: sketchInR2,
+		BuildPath: buildInR2,
+		ELFPath:   symlinkELF,
+		FQBN:      "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("RecordManifest(explicit ELFPath) = %v, want ErrWorkspaceEscape", err)
+	}
+
+	// Resolve with explicit BuildPath (discovery) must reject cross-root symlink ELF.
+	if _, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
+		SketchDir: sketchInR2,
+		BuildPath: buildInR2,
+		FQBN:      "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("Resolve(discovery) = %v, want ErrWorkspaceEscape", err)
+	}
+
+	// Resolve with explicit BuildPath and explicit ELFPath must reject cross-root symlink ELF.
+	if _, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
+		SketchDir: sketchInR2,
+		BuildPath: buildInR2,
+		ELFPath:   symlinkELF,
+		FQBN:      "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("Resolve(explicit BuildPath+ELFPath) = %v, want ErrWorkspaceEscape", err)
+	}
+
+	// Resolve without BuildPath and explicit ELFPath must reject cross-root symlink ELF.
+	if _, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
+		SketchDir: sketchInR2,
+		ELFPath:   symlinkELF,
+		FQBN:      "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("Resolve(explicit ELFPath only) = %v, want ErrWorkspaceEscape", err)
+	}
+}
+
+func TestResolver_MultiRootRejectsAliasedParentCrossRootSymlinkELF(t *testing.T) {
+	base := t.TempDir()
+	realBase := filepath.Join(base, "real")
+	aliasBase := filepath.Join(base, "alias")
+	r1 := filepath.Join(realBase, "r1")
+	r2 := filepath.Join(realBase, "r2")
+
+	otherELF := filepath.Join(r1, "other", "app.ino.elf")
+	writeFakeELF(t, otherELF, "secret-r1-elf")
+
+	sketchInR2 := filepath.Join(r2, "sketch")
+	if err := os.MkdirAll(sketchInR2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sketchInR2, "sketch.ino"), []byte("void setup(){}\nvoid loop(){}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	buildInR2 := filepath.Join(r2, "build")
+	if err := os.MkdirAll(buildInR2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherELF, filepath.Join(buildInR2, "app.ino.elf")); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+	if err := os.Symlink(realBase, aliasBase); err != nil {
+		t.Skipf("directory symlink creation not permitted in this environment: %v", err)
+	}
+
+	subLinkDir := filepath.Join(r2, "sub_symlink_dir")
+	if err := os.Symlink(filepath.Join(r1, "other"), subLinkDir); err != nil {
+		t.Skipf("directory symlink creation not permitted in this environment: %v", err)
+	}
+
+	wsSet, err := fsguard.NewWorkspaceSet([]string{r1, r2}, fsguard.WorkspaceSourceFlag, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := artifacts.NewResolver(wsSet, nil, domain.RealClock{})
+
+	aliasedSketch := filepath.Join(aliasBase, "r2", "sketch")
+	aliasedBuild := filepath.Join(aliasBase, "r2", "build")
+	aliasedELF := filepath.Join(aliasedBuild, "app.ino.elf")
+	aliasedSubDirELF := filepath.Join(aliasBase, "r2", "sub_symlink_dir", "app.ino.elf")
+
+	// 1. Resolve with aliased BuildPath and aliased leaf-symlink ELFPath must reject.
+	if _, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
+		SketchDir: aliasedSketch,
+		BuildPath: aliasedBuild,
+		ELFPath:   aliasedELF,
+		FQBN:      "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("Resolve(aliased BuildPath+ELFPath) = %v, want ErrWorkspaceEscape", err)
+	}
+
+	// 2. Resolve with empty BuildPath and aliased leaf-symlink ELFPath must reject.
+	if _, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
+		SketchDir: aliasedSketch,
+		ELFPath:   aliasedELF,
+		FQBN:      "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("Resolve(aliased ELFPath only) = %v, want ErrWorkspaceEscape", err)
+	}
+
+	// 3. Resolve with aliased parent + cross-root symlinked subdirectory must reject.
+	if _, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
+		SketchDir: aliasedSketch,
+		BuildPath: aliasedBuild,
+		ELFPath:   aliasedSubDirELF,
+		FQBN:      "esp32:esp32:esp32",
+	}); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("Resolve(aliased sub_symlink_dir ELFPath) = %v, want ErrWorkspaceEscape", err)
+	}
+
+	// 4. Legitimate non-symlink ELF in r1 via non-aliased path must still resolve cleanly.
+	if res, err := resolver.Resolve(context.Background(), artifacts.ResolveELFRequest{
+		SketchDir: aliasedSketch,
+		ELFPath:   otherELF,
+		FQBN:      "esp32:esp32:esp32",
+	}); err != nil {
+		t.Fatalf("Resolve(legitimate r1 ELFPath) unexpected error: %v", err)
+	} else if res.ELFPath == "" {
+		t.Fatalf("expected non-empty ELFPath for legitimate r1 ELF")
+	}
+}

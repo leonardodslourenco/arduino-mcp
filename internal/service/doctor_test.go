@@ -1320,3 +1320,55 @@ func TestSerialMonitorWriteResetAndWait_ServiceForwarding(t *testing.T) {
 		t.Fatalf("expected matched READY entry, got %+v", readOut)
 	}
 }
+
+func TestDoctorEnvironmentCheck_MultiRootWorkspaceSet(t *testing.T) {
+	r1 := t.TempDir()
+	r2 := t.TempDir()
+	sketchInR2 := filepath.Join(r2, "blink")
+	if err := os.MkdirAll(sketchInR2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sketchInR2, "blink.ino"), []byte("void setup(){}\nvoid loop(){}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsSet, err := fsguard.NewWorkspaceSet([]string{r1, r2}, fsguard.WorkspaceSourceEnv, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := &fakeClock{now: time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)}
+	mem, err := memreport.NewReporter(wsSet, nil, clk, memreport.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := artifacts.NewResolver(wsSet, nil, clk)
+	cli := &fakeCLI{}
+	svc, err := NewDoctorService(Deps{
+		CLI:       cli,
+		Artifacts: art,
+		Crash:     &fakeCrashDecoder{},
+		Serial:    serialmon.NewPortCoordinator(newFakeSerialOpener(), serialmon.WithClock(clk)),
+		Memory:    mem,
+		Workspace: wsSet,
+		Clock:     clk,
+		CLIBinary: "arduino-cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if err != nil {
+		t.Fatalf("DoctorEnvironmentCheck failed: %v", err)
+	}
+	roots := wsSet.Roots()
+	if out.WorkspaceRoot != roots[0] {
+		t.Fatalf("WorkspaceRoot = %q, want %q", out.WorkspaceRoot, roots[0])
+	}
+	if len(out.WorkspaceRoots) != 2 || out.WorkspaceRoots[0] != roots[0] || out.WorkspaceRoots[1] != roots[1] {
+		t.Fatalf("WorkspaceRoots = %v, want %v", out.WorkspaceRoots, roots)
+	}
+	if out.WorkspaceSource != string(fsguard.WorkspaceSourceEnv) {
+		t.Fatalf("WorkspaceSource = %q, want env", out.WorkspaceSource)
+	}
+}

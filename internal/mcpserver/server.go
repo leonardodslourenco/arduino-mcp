@@ -41,15 +41,17 @@ type Service interface {
 
 // Options configures an MCP Server instance.
 type Options struct {
-	Version    string
-	Logger     *slog.Logger
-	OnShutdown func(ctx context.Context) error
+	Version        string
+	Logger         *slog.Logger
+	WorkspaceRoots RootsUpdater
+	OnShutdown     func(ctx context.Context) error
 }
 
 // Server wraps the official MCP Go SDK server and registers all arduino-mcp tools.
 type Server struct {
 	mcp        *mcp.Server
 	logger     *slog.Logger
+	roots      *rootsSyncer
 	onShutdown func(ctx context.Context) error
 }
 
@@ -67,15 +69,28 @@ func New(svc Service, opts Options) (*Server, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
+	syncer := newRootsSyncer(opts.WorkspaceRoots, logger)
 	m := mcp.NewServer(&mcp.Implementation{
 		Name:    serverName,
 		Title:   serverTitle,
 		Version: version,
-	}, nil)
+	}, &mcp.ServerOptions{
+		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
+			if req != nil {
+				syncer.trigger(req.Session)
+			}
+		},
+		RootsListChangedHandler: func(_ context.Context, req *mcp.RootsListChangedRequest) {
+			if req != nil {
+				syncer.trigger(req.Session)
+			}
+		},
+	})
 
 	s := &Server{
 		mcp:        m,
 		logger:     logger,
+		roots:      syncer,
 		onShutdown: opts.OnShutdown,
 	}
 
@@ -161,12 +176,16 @@ func (s *Server) MCPServer() *mcp.Server {
 }
 
 // Run serves MCP requests over transport until EOF, error, or context cancellation,
-// then runs OnShutdown with a bounded 5s cleanup context.
+// cancels and waits for any in-flight MCP roots sync, then runs OnShutdown with a bounded 5s cleanup context.
 func (s *Server) Run(ctx context.Context, transport mcp.Transport) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	s.roots.setRunContext(runCtx)
 	defer func() {
+		cancelRun()
+		s.roots.stop()
 		if s.onShutdown == nil {
 			return
 		}
@@ -176,7 +195,7 @@ func (s *Server) Run(ctx context.Context, transport mcp.Transport) error {
 			s.logger.Error("shutdown cleanup returned error", "error", err)
 		}
 	}()
-	return s.mcp.Run(ctx, transport)
+	return s.mcp.Run(runCtx, transport)
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -192,7 +211,7 @@ func registerTool[In any, Out any](
 		Name:        name,
 		Description: description,
 		Annotations: annotations,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (callRes *mcp.CallToolResult, callOut any, callErr error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, input In) (callRes *mcp.CallToolResult, callOut any, callErr error) {
 		defer func() {
 			if r := recover(); r != nil {
 				s.logger.Error("tool handler panic recovered",
@@ -205,6 +224,11 @@ func registerTool[In any, Out any](
 				callErr = nil
 			}
 		}()
+		var sess *mcp.ServerSession
+		if req != nil {
+			sess = req.Session
+		}
+		s.roots.ensureSynced(ctx, sess)
 		out, err := fn(ctx, input)
 		if err != nil {
 			return s.toolErrorResult(name, err), nil, nil

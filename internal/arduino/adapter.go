@@ -523,7 +523,7 @@ func (a *CLIAdapter) Compile(ctx context.Context, req CompileRequest) (*CompileR
 	res, err := a.runner.Run(ctx, execx.CommandSpec{
 		Binary:         a.binaryPath,
 		Args:           args,
-		Dir:            a.guard.Root(),
+		Dir:            owningRoot(a.guard, sketchAbs),
 		Timeout:        timeout,
 		MaxStdoutBytes: defaultBuildOutputCap,
 		MaxStderrBytes: defaultBuildOutputCap,
@@ -668,7 +668,7 @@ func (a *CLIAdapter) Upload(ctx context.Context, req UploadRequest) (*UploadResu
 	res, err := a.runner.Run(ctx, execx.CommandSpec{
 		Binary:         a.binaryPath,
 		Args:           args,
-		Dir:            a.guard.Root(),
+		Dir:            owningRoot(a.guard, sketchAbs),
 		Timeout:        timeout,
 		MaxStdoutBytes: defaultBuildOutputCap,
 		MaxStderrBytes: defaultBuildOutputCap,
@@ -935,4 +935,18 @@ func (u *updatedUploadPortField) UnmarshalJSON(data []byte) error {
 	}
 	u.Address = obj.Address
 	return nil
+}
+
+func owningRoot(guard fsguard.PathGuard, absPath string) string {
+	if guard == nil {
+		return ""
+	}
+	if absPath != "" {
+		if wr, ok := guard.(fsguard.WorkspaceResolver); ok {
+			if owner, err := wr.OwningGuard(absPath); err == nil && owner != nil {
+				return owner.Root()
+			}
+		}
+	}
+	return guard.Root()
 }
