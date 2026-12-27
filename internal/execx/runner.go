@@ -277,29 +277,31 @@ func (r *OSRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, er
 	return res, nil
 }
 
-func validateSpec(spec CommandSpec) error {
-	if strings.TrimSpace(spec.Binary) == "" {
+// ValidateBinarySafety rejects empty, whitespace-padded, control-character,
+// shell, and platform-disallowed script/batch shim targets.
+func ValidateBinarySafety(binary string) error {
+	if strings.TrimSpace(binary) == "" {
 		return domain.NewError(
 			domain.ErrValidation,
 			"command binary must not be empty",
 			"Specify the exact executable path or binary name.",
 		)
 	}
-	if spec.Binary != strings.TrimSpace(spec.Binary) {
+	if binary != strings.TrimSpace(binary) {
 		return domain.NewError(
 			domain.ErrValidation,
 			"command binary must not have leading or trailing whitespace",
 			"Provide the exact executable path or binary name without surrounding whitespace.",
 		)
 	}
-	if hasControlChar(spec.Binary) {
+	if hasControlChar(binary) {
 		return domain.NewError(
 			domain.ErrValidation,
 			"command binary contains control characters",
 			"Provide a valid executable name or path.",
 		)
 	}
-	base := strings.ToLower(binaryBaseName(spec.Binary))
+	base := strings.ToLower(binaryBaseName(binary))
 	if _, forbidden := disallowedShells[base]; forbidden {
 		return domain.NewError(
 			domain.ErrValidation,
@@ -307,7 +309,11 @@ func validateSpec(spec CommandSpec) error {
 			"Invoke the target executable directly with an explicit argument slice.",
 		)
 	}
-	if err := validateBinaryTarget(spec.Binary); err != nil {
+	return validateBinaryTarget(binary)
+}
+
+func validateSpec(spec CommandSpec) error {
+	if err := ValidateBinarySafety(spec.Binary); err != nil {
 		return err
 	}
 	for i, arg := range spec.Args {

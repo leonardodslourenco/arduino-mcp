@@ -233,6 +233,31 @@ func TestOSRunner_ValidationAndNotFound(t *testing.T) {
 	}
 }
 
+func TestValidateBinarySafety(t *testing.T) {
+	if err := execx.ValidateBinarySafety("arduino-cli"); err != nil {
+		t.Fatalf("expected arduino-cli to be allowed, got %v", err)
+	}
+	if err := execx.ValidateBinarySafety("/usr/local/bin/arduino-cli"); err != nil {
+		t.Fatalf("expected full binary path to be allowed, got %v", err)
+	}
+	for _, bad := range []string{
+		"",
+		"   ",
+		" arduino-cli ",
+		"arduino-cli\n",
+		"cmd.exe",
+		`C:\Windows\System32\cmd.exe`,
+		"/bin/sh",
+		"powershell.exe",
+		"pwsh",
+		"wscript.exe",
+	} {
+		if err := execx.ValidateBinarySafety(bad); !domain.IsCode(err, domain.ErrValidation) {
+			t.Errorf("ValidateBinarySafety(%q) = %v, want ErrValidation", bad, err)
+		}
+	}
+}
+
 func TestOSRunner_PreStartDeadlineTimeout(t *testing.T) {
 	runner := execx.NewOSRunner(nil)
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))

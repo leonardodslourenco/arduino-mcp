@@ -18,6 +18,15 @@ type ConfigDumpResult struct {
 	UserDir      string `json:"user_dir,omitempty"`
 }
 
+// InstalledCore represents an installed board platform from `arduino-cli core list --json`.
+type InstalledCore struct {
+	ID               string `json:"id"`
+	Name             string `json:"name,omitempty"`
+	InstalledVersion string `json:"installed_version"`
+	LatestVersion    string `json:"latest_version,omitempty"`
+	Maintainer       string `json:"maintainer,omitempty"`
+}
+
 // MatchingBoard represents a board identified on a detected serial port.
 type MatchingBoard struct {
 	Name string `json:"name"`

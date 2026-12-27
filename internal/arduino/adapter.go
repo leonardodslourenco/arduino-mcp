@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -48,6 +49,7 @@ var portAccessDeniedPatterns = []string{
 type Client interface {
 	Version(ctx context.Context) (*VersionInfo, error)
 	ConfigDump(ctx context.Context) (*ConfigDumpResult, error)
+	CoreList(ctx context.Context) ([]InstalledCore, error)
 	BoardList(ctx context.Context) ([]DetectedPort, error)
 	Compile(ctx context.Context, req CompileRequest) (*CompileResult, error)
 	Upload(ctx context.Context, req UploadRequest) (*UploadResult, error)
@@ -343,6 +345,100 @@ func (a *CLIAdapter) BoardList(ctx context.Context) ([]DetectedPort, error) {
 		ports = append(ports, dp)
 	}
 	return ports, nil
+}
+
+// CoreList queries `arduino-cli core list --json` and parses v1 `platforms`.
+func (a *CLIAdapter) CoreList(ctx context.Context) ([]InstalledCore, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           []string{"core", "list", "--json"},
+		Timeout:        defaultMetadataTimeout,
+		MaxStdoutBytes: defaultBuildOutputCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli core list"); err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, domain.NewError(
+			domain.ErrInternal,
+			fmt.Sprintf("arduino-cli core list exited with status %d", res.ExitCode),
+			"Verify your arduino-cli installation and board package index.",
+		).WithDetails(commandFailureDetails(res))
+	}
+
+	trimmed := bytes.TrimSpace(res.Stdout)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"incompatible arduino-cli v0.x core list JSON shape (top-level array)",
+			"Upgrade to arduino-cli >= 1.0.",
+		)
+	}
+
+	type rawRelease struct {
+		Name string `json:"name"`
+	}
+	var payload struct {
+		Platforms []struct {
+			ID               string                `json:"id"`
+			Name             string                `json:"name"`
+			Maintainer       string                `json:"maintainer"`
+			InstalledVersion string                `json:"installed_version"`
+			LatestVersion    string                `json:"latest_version"`
+			Releases         map[string]rawRelease `json:"releases"`
+		} `json:"platforms"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli core list JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			err,
+		)
+	}
+
+	cores := make([]InstalledCore, 0, len(payload.Platforms))
+	for _, p := range payload.Platforms {
+		name := ""
+		if rel, ok := p.Releases[p.InstalledVersion]; ok && strings.TrimSpace(rel.Name) != "" {
+			name = rel.Name
+		} else if rel, ok := p.Releases[p.LatestVersion]; ok && strings.TrimSpace(rel.Name) != "" {
+			name = rel.Name
+		} else if len(p.Releases) > 0 {
+			versions := make([]string, 0, len(p.Releases))
+			for v := range p.Releases {
+				versions = append(versions, v)
+			}
+			sort.Strings(versions)
+			for _, v := range versions {
+				if relName := strings.TrimSpace(p.Releases[v].Name); relName != "" {
+					name = p.Releases[v].Name
+					break
+				}
+			}
+		}
+		if name == "" {
+			name = p.Name
+		}
+		cores = append(cores, InstalledCore{
+			ID:               p.ID,
+			Name:             name,
+			InstalledVersion: p.InstalledVersion,
+			LatestVersion:    p.LatestVersion,
+			Maintainer:       p.Maintainer,
+		})
+	}
+	sort.Slice(cores, func(i, j int) bool {
+		return cores[i].ID < cores[j].ID
+	})
+	return cores, nil
 }
 
 // Compile validates all arguments against fsguard, ensures the build directory exists
