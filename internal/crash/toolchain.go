@@ -81,6 +81,13 @@ func NewPackageToolchainResolver(provider DataDirProvider) *PackageToolchainReso
 	return &PackageToolchainResolver{provider: provider}
 }
 
+// ArchProbeResult holds the outcome of probing one target architecture.
+type ArchProbeResult struct {
+	Arch       domain.Arch
+	Resolution *ToolchainResolution
+	Err        error
+}
+
 // Resolve locates and validates an addr2line binary for req.
 func (r *PackageToolchainResolver) Resolve(ctx context.Context, req ToolchainRequest) (*ToolchainResolution, error) {
 	if ctx == nil {
@@ -98,18 +105,80 @@ func (r *PackageToolchainResolver) Resolve(ctx context.Context, req ToolchainReq
 	packagesRoot := filepath.Join(dataDir, "packages")
 	guard, err := fsguard.NewReadOnlyRootGuard(packagesRoot)
 	if err != nil {
-		return nil, domain.WrapError(
-			domain.ErrToolchainNotFound,
-			fmt.Sprintf("Arduino packages directory is unavailable at %q", packagesRoot),
-			"Install the target board core using `arduino-cli core install esp32:esp32` or `esp8266:esp8266`.",
-			err,
-		).WithDetails(map[string]any{
-			"data_dir":      dataDir,
-			"packages_root": packagesRoot,
-			"arch":          req.Arch,
-		})
+		return nil, missingPackagesError(dataDir, packagesRoot, req.Arch, err)
 	}
 
+	return resolveWithGuard(guard, dataDir, req)
+}
+
+// ProbeArches probes multiple target architectures while constructing the
+// read-only packages directory guard only once. If dataDir is empty, it is
+// resolved via the configured DataDirProvider once for the entire batch.
+func (r *PackageToolchainResolver) ProbeArches(ctx context.Context, dataDir string, arches []domain.Arch) []ArchProbeResult {
+	results := make([]ArchProbeResult, len(arches))
+	if len(arches) == 0 {
+		return results
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		wrapped := domain.WrapError(domain.ErrInternal, "toolchain resolution canceled", "", err)
+		for i, arch := range arches {
+			results[i] = ArchProbeResult{Arch: arch, Err: wrapped}
+		}
+		return results
+	}
+
+	resolvedDir := strings.TrimSpace(dataDir)
+	if resolvedDir == "" {
+		var err error
+		resolvedDir, err = r.resolveDataDir(ctx)
+		if err != nil {
+			for i, arch := range arches {
+				results[i] = ArchProbeResult{Arch: arch, Err: err}
+			}
+			return results
+		}
+	}
+
+	packagesRoot := filepath.Join(resolvedDir, "packages")
+	guard, err := fsguard.NewReadOnlyRootGuard(packagesRoot)
+	if err != nil {
+		for i, arch := range arches {
+			results[i] = ArchProbeResult{
+				Arch: arch,
+				Err:  missingPackagesError(resolvedDir, packagesRoot, arch, err),
+			}
+		}
+		return results
+	}
+
+	for i, arch := range arches {
+		tc, resolveErr := resolveWithGuard(guard, resolvedDir, ToolchainRequest{Arch: arch})
+		results[i] = ArchProbeResult{
+			Arch:       arch,
+			Resolution: tc,
+			Err:        resolveErr,
+		}
+	}
+	return results
+}
+
+func missingPackagesError(dataDir, packagesRoot string, arch domain.Arch, err error) error {
+	return domain.WrapError(
+		domain.ErrToolchainNotFound,
+		fmt.Sprintf("Arduino packages directory is unavailable at %q", packagesRoot),
+		"Install the target board core using `arduino-cli core install esp32:esp32` or `esp8266:esp8266`.",
+		err,
+	).WithDetails(map[string]any{
+		"data_dir":      dataDir,
+		"packages_root": packagesRoot,
+		"arch":          arch,
+	})
+}
+
+func resolveWithGuard(guard *fsguard.ReadOnlyRootGuard, dataDir string, req ToolchainRequest) (*ToolchainResolution, error) {
 	suffix := exeSuffix()
 	chip := normalizeChipHint(req.ChipHint)
 

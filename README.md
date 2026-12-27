@@ -24,6 +24,27 @@ Ships as a single native binary (~13 MiB) with zero shell interpolation, workspa
 
 ## Quick Start
 
+### CLI Usage
+
+Running `arduino-mcp` with no arguments (or `arduino-mcp serve`) starts the MCP stdio server (emitting a one-line notice to `stderr` when launched from an interactive terminal):
+
+```bash
+# Print version or usage help
+arduino-mcp --version
+arduino-mcp --help
+
+# Diagnose local arduino-cli, cores, boards, and addr2line toolchains directly
+arduino-mcp doctor
+arduino-mcp doctor --json
+
+# Generate ready-to-paste MCP client config (dry-run by default)
+arduino-mcp init --client antigravity
+arduino-mcp init --client claude --workspace /path/to/sketches
+arduino-mcp init --client cursor --write   # atomically merges without altering sibling servers
+```
+
+When `ARDUINO_MCP_CLI_PATH` is unset, `arduino-mcp` safely auto-discovers `arduino-cli` in order: **`PATH` → bundled Arduino IDE 2 → user bin dirs (`~/go/bin`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`)**, rejecting shell/script shims.
+
 ### Prerequisites
 
 - **Go `1.25+`** (pure Go, `CGO_ENABLED=0` — no C compiler required).
@@ -105,11 +126,13 @@ agy plugin validate --strict ./plugins/arduino-mcp
 
 ## MCP Tools (10)
 
+Every tool declares explicit MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so MCP clients can distinguish read-only diagnostics from mutating or flashing actions.
+
 | Tool | Description |
 | :--- | :--- |
-| `doctor_environment_check` | Checks `arduino-cli` version, data directory, workspace confinement, active serial sessions, and installed `addr2line` toolchains. |
+| `doctor_environment_check` | Checks `arduino-cli` path/discovery source/version, `data_dir`, installed cores (`installed_cores`), workspace confinement, active serial sessions, and `addr2line` toolchains (`found`/`not_installed`/`error`). Results are TTL-cached (30s) with `refresh: true` to bypass cache. |
 | `board_list` | Lists connected boards/ports enriched with live serial monitor ownership state and baud rate. |
-| `sketch_compile` | Compiles a sketch inside the workspace, records `.arduino-mcp-manifest.json` (SHA-256 of `.elf` + sources), and persists Flash/RAM metrics. |
+| `sketch_compile` | Compiles a sketch inside the workspace (serialized per `build_path`), records full `.arduino-mcp-manifest.json` on disk, and persists Flash/RAM metrics. Returns a compact summary (`source_count`, omitting `manifest.sources` and `compiler_out` on success) unless `verbose: true`. |
 | `sketch_upload` | Flashes firmware while coordinating exclusive port ownership via `PortCoordinator.WithUploadLock` (`resume_monitor: true` by default, USB-CDC migration aware). |
 | `serial_monitor_start` | Starts exclusive background serial monitoring on a port (`115200` baud default) with a bounded ring buffer. |
 | `serial_monitor_read` | Reads buffered log entries with monotonic cursors (`next_cursor`, `oldest_available`, `cursor_truncated`, `dropped_entries`). |
@@ -132,7 +155,7 @@ agy plugin validate --strict ./plugins/arduino-mcp
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"demo-client","version":"1.0.0"}}}
 
 // <- stdout
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"logging":{},"tools":{"listChanged":true}},"protocolVersion":"2025-03-26","serverInfo":{"name":"arduino-mcp","title":"Arduino MCP","version":"1.0.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"logging":{},"tools":{"listChanged":true}},"protocolVersion":"2025-03-26","serverInfo":{"name":"arduino-mcp","title":"Arduino MCP","version":"1.1.0"}}}
 
 // -> stdin (tools/call: serial_diagnose with invalid port)
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"serial_diagnose","arguments":{"port":"INVALID"}}}
@@ -141,7 +164,7 @@ agy plugin validate --strict ./plugins/arduino-mcp
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"code\":\"VALIDATION_ERROR\",\"message\":\"invalid Windows serial port \\\"INVALID\\\"\",\"hint\":\"Windows serial ports must match COM1..COM999 or \\\\\\\\.\\\\COM1..\\\\\\\\.\\\\COM999.\"}"}],"isError":true}}
 
 // <- stderr (isolated structured slog JSON)
-{"time":"2026-12-23T20:33:40.6207822Z","level":"INFO","msg":"starting arduino-mcp stdio server","version":"1.0.0","workspace":"C:\\workspace\\arduino-mcp","cli_binary":"arduino-cli","extra_build_roots":0}
+{"time":"2026-12-23T20:33:40.6207822Z","level":"INFO","msg":"starting arduino-mcp stdio server","version":"1.1.0","workspace":"C:\\workspace\\arduino-mcp","cli_binary":"arduino-cli","extra_build_roots":0}
 ```
 
 ---

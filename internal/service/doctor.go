@@ -27,6 +27,7 @@ const (
 	maxChipHintLength        = 64
 	defaultSerialReadLimit   = 200
 	maxSerialReadLimit       = 4096
+	defaultMetadataCacheTTL  = 30 * time.Second
 )
 
 // Deps supplies all injected subsystems to DoctorService.
@@ -43,6 +44,7 @@ type Deps struct {
 	CLIBinary          string
 	CLIDiscoverySource string
 	MemConfig          memreport.Config
+	MetadataCacheTTL   time.Duration
 }
 
 // DoctorService orchestrates M1-M3 and memreport operations behind a typed application facade.
@@ -59,6 +61,176 @@ type DoctorService struct {
 	cliBinary          string
 	cliDiscoverySource string
 	memConfig          memreport.Config
+	metaCache          *metadataCache
+	buildLocks         *buildPathLocker
+}
+
+type buildLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
+// buildPathLocker serializes concurrent compile/manifest/memory writes targeting
+// the same canonical build_path while letting distinct build_paths run in parallel.
+type buildPathLocker struct {
+	mu      sync.Mutex
+	entries map[string]*buildLockEntry
+}
+
+func newBuildPathLocker() *buildPathLocker {
+	return &buildPathLocker{entries: make(map[string]*buildLockEntry)}
+}
+
+func canonicalBuildLockKey(buildAbs string) string {
+	key := filepath.Clean(buildAbs)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+func (l *buildPathLocker) lock(ctx context.Context, buildAbs string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrInternal,
+			fmt.Sprintf("canceled while waiting for build lock on %q", buildAbs),
+			"Retry compilation when the concurrent build completes.",
+			err,
+		)
+	}
+	key := canonicalBuildLockKey(buildAbs)
+
+	l.mu.Lock()
+	entry, ok := l.entries[key]
+	if !ok {
+		entry = &buildLockEntry{ch: make(chan struct{}, 1)}
+		l.entries[key] = entry
+	}
+	entry.refs++
+	l.mu.Unlock()
+
+	select {
+	case entry.ch <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-entry.ch
+				l.releaseRef(key, entry)
+			})
+		}, nil
+	case <-ctx.Done():
+		l.releaseRef(key, entry)
+		return nil, domain.WrapError(
+			domain.ErrInternal,
+			fmt.Sprintf("canceled while waiting for build lock on %q", buildAbs),
+			"Retry compilation when the concurrent build completes.",
+			ctx.Err(),
+		)
+	}
+}
+
+func (l *buildPathLocker) releaseRef(key string, entry *buildLockEntry) {
+	l.mu.Lock()
+	entry.refs--
+	if entry.refs == 0 && l.entries[key] == entry {
+		delete(l.entries, key)
+	}
+	l.mu.Unlock()
+}
+
+type cacheEntry[T any] struct {
+	val       T
+	expiresAt time.Time
+	valid     bool
+}
+
+type metadataCache struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	clock   domain.Clock
+	version cacheEntry[arduino.VersionInfo]
+	config  cacheEntry[arduino.ConfigDumpResult]
+	cores   cacheEntry[[]arduino.InstalledCore]
+}
+
+func cloneCores(in []arduino.InstalledCore) []arduino.InstalledCore {
+	if in == nil {
+		return nil
+	}
+	out := make([]arduino.InstalledCore, len(in))
+	copy(out, in)
+	return out
+}
+
+func (c *metadataCache) getVersion(now time.Time) (*arduino.VersionInfo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.version.valid || !now.Before(c.version.expiresAt) {
+		return nil, false
+	}
+	cp := c.version.val
+	return &cp, true
+}
+
+func (c *metadataCache) setVersion(v *arduino.VersionInfo) {
+	if v == nil || c.ttl <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.version = cacheEntry[arduino.VersionInfo]{
+		val:       *v,
+		expiresAt: c.clock.Now().Add(c.ttl),
+		valid:     true,
+	}
+	c.mu.Unlock()
+}
+
+func (c *metadataCache) getConfig(now time.Time) (*arduino.ConfigDumpResult, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.config.valid || !now.Before(c.config.expiresAt) {
+		return nil, false
+	}
+	cp := c.config.val
+	return &cp, true
+}
+
+func (c *metadataCache) setConfig(cfg *arduino.ConfigDumpResult) {
+	if cfg == nil || c.ttl <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.config = cacheEntry[arduino.ConfigDumpResult]{
+		val:       *cfg,
+		expiresAt: c.clock.Now().Add(c.ttl),
+		valid:     true,
+	}
+	c.mu.Unlock()
+}
+
+func (c *metadataCache) getCores(now time.Time) ([]arduino.InstalledCore, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cores.valid || !now.Before(c.cores.expiresAt) {
+		return nil, false
+	}
+	return cloneCores(c.cores.val), true
+}
+
+func (c *metadataCache) setCores(cores []arduino.InstalledCore) {
+	if c.ttl <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.cores = cacheEntry[[]arduino.InstalledCore]{
+		val:       cloneCores(cores),
+		expiresAt: c.clock.Now().Add(c.ttl),
+		valid:     true,
+	}
+	c.mu.Unlock()
 }
 
 // NewDoctorService validates dependencies and constructs a DoctorService.
@@ -103,6 +275,12 @@ func NewDoctorService(deps Deps) (*DoctorService, error) {
 			roots = append(roots, r)
 		}
 	}
+	cacheTTL := deps.MetadataCacheTTL
+	if cacheTTL == 0 {
+		cacheTTL = defaultMetadataCacheTTL
+	} else if cacheTTL < 0 {
+		cacheTTL = 0
+	}
 	return &DoctorService{
 		cli:                deps.CLI,
 		artifacts:          deps.Artifacts,
@@ -116,6 +294,11 @@ func NewDoctorService(deps Deps) (*DoctorService, error) {
 		cliBinary:          cliBin,
 		cliDiscoverySource: strings.TrimSpace(deps.CLIDiscoverySource),
 		memConfig:          memCfg,
+		metaCache: &metadataCache{
+			ttl:   cacheTTL,
+			clock: clk,
+		},
+		buildLocks: newBuildPathLocker(),
 	}, nil
 }
 
@@ -128,7 +311,9 @@ func (s *DoctorService) CloseAll(ctx context.Context) error {
 }
 
 // EnvironmentCheckInput configures doctor_environment_check.
-type EnvironmentCheckInput struct{}
+type EnvironmentCheckInput struct {
+	Refresh bool `json:"refresh,omitempty" jsonschema:"Bypass cached CLI metadata and re-query arduino-cli directly"`
+}
 
 // ToolchainProbe reports whether an addr2line binary was found for a target architecture.
 type ToolchainProbe struct {
@@ -159,7 +344,7 @@ type EnvironmentCheckOutput struct {
 
 // DoctorEnvironmentCheck inspects arduino-cli, data directory, installed cores, workspace confinement,
 // active serial sessions, and non-shell Arduino15/packages addr2line probes.
-func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ EnvironmentCheckInput) (*EnvironmentCheckOutput, error) {
+func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, in EnvironmentCheckInput) (*EnvironmentCheckOutput, error) {
 	extraPaths := make([]string, 0, len(s.extraRoots))
 	for _, r := range s.extraRoots {
 		extraPaths = append(extraPaths, r.Root())
@@ -180,28 +365,61 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ Environmen
 		ActiveSessions:     activeCount,
 	}
 
+	now := s.clock.Now()
+	useCache := s.metaCache != nil && s.metaCache.ttl > 0 && !in.Refresh
+
 	var (
 		ver      *arduino.VersionInfo
 		verErr   error
 		cfg      *arduino.ConfigDumpResult
 		cfgErr   error
 		cores    []arduino.InstalledCore
+		coresHit bool
 		coresErr error
 		wg       sync.WaitGroup
 	)
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		ver, verErr = s.cli.Version(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		cfg, cfgErr = s.cli.ConfigDump(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		cores, coresErr = s.cli.CoreList(ctx)
-	}()
+	if useCache {
+		if cached, ok := s.metaCache.getVersion(now); ok {
+			ver = cached
+		}
+		if cached, ok := s.metaCache.getConfig(now); ok {
+			cfg = cached
+		}
+		if cached, ok := s.metaCache.getCores(now); ok {
+			cores = cached
+			coresHit = true
+		}
+	}
+	if ver == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ver, verErr = s.cli.Version(ctx)
+			if verErr == nil && ver != nil && s.metaCache != nil && s.metaCache.ttl > 0 {
+				s.metaCache.setVersion(ver)
+			}
+		}()
+	}
+	if cfg == nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cfg, cfgErr = s.cli.ConfigDump(ctx)
+			if cfgErr == nil && cfg != nil && s.metaCache != nil && s.metaCache.ttl > 0 {
+				s.metaCache.setConfig(cfg)
+			}
+		}()
+	}
+	if !coresHit {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cores, coresErr = s.cli.CoreList(ctx)
+			if coresErr == nil && s.metaCache != nil && s.metaCache.ttl > 0 {
+				s.metaCache.setCores(cores)
+			}
+		}()
+	}
 	wg.Wait()
 
 	if verErr != nil {
@@ -219,7 +437,7 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ Environmen
 	if coresErr != nil {
 		out.Issues = append(out.Issues, fmt.Sprintf("arduino-cli core list failed: %v", coresErr))
 	} else if len(cores) > 0 {
-		out.InstalledCores = cores
+		out.InstalledCores = cloneCores(cores)
 	}
 
 	dataDirForProbe := out.DataDir
@@ -231,10 +449,10 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ Environmen
 		domain.ArchESP32RISCV,
 		domain.ArchESP8266Xtensa,
 	}
-	out.ToolchainProbes = make([]ToolchainProbe, 0, len(probedArches))
-	for _, arch := range probedArches {
-		tc, err := tcResolver.Resolve(ctx, crash.ToolchainRequest{Arch: arch})
-		out.ToolchainProbes = append(out.ToolchainProbes, classifyToolchainProbe(arch, tc, err))
+	probeResults := tcResolver.ProbeArches(ctx, out.DataDir, probedArches)
+	out.ToolchainProbes = make([]ToolchainProbe, 0, len(probeResults))
+	for _, res := range probeResults {
+		out.ToolchainProbes = append(out.ToolchainProbes, classifyToolchainProbe(res.Arch, res.Resolution, res.Err))
 	}
 
 	out.OK = len(out.Issues) == 0
@@ -363,22 +581,61 @@ type CompileInput struct {
 	ExportBinaries bool   `json:"export_binaries,omitempty" jsonschema:"Export compiled binaries alongside the sketch"`
 	Warnings       string `json:"warnings,omitempty" jsonschema:"Compiler warnings level: none, default, more, or all"`
 	Clean          bool   `json:"clean,omitempty" jsonschema:"Force clean rebuild before compiling"`
+	Verbose        bool   `json:"verbose,omitempty" jsonschema:"Include full compiler stdout and per-file manifest source hashes in the response"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Optional compile timeout in seconds (max 600)"`
+}
+
+// CompileManifestSummary exposes build manifest metadata in sketch_compile responses,
+// omitting per-file source digests by default for token efficiency while keeping
+// the full manifest persisted on disk.
+type CompileManifestSummary struct {
+	SchemaVersion int                          `json:"schema_version"`
+	SketchRelPath string                       `json:"sketch_rel_path"`
+	FQBN          string                       `json:"fqbn"`
+	ELFRelPath    string                       `json:"elf_rel_path"`
+	ELFSHA256     string                       `json:"elf_sha256"`
+	ELFSizeBytes  int64                        `json:"elf_size_bytes"`
+	CompilerPath  string                       `json:"compiler_path,omitempty"`
+	BuiltAtUTC    time.Time                    `json:"built_at_utc"`
+	SourceCount   int                          `json:"source_count"`
+	Sources       []artifacts.SourceFileDigest `json:"sources,omitempty"`
+}
+
+func summarizeManifest(m *artifacts.BuildManifest, includeSources bool) *CompileManifestSummary {
+	if m == nil {
+		return nil
+	}
+	summary := &CompileManifestSummary{
+		SchemaVersion: m.SchemaVersion,
+		SketchRelPath: m.SketchRelPath,
+		FQBN:          m.FQBN,
+		ELFRelPath:    m.ELFRelPath,
+		ELFSHA256:     m.ELFSHA256,
+		ELFSizeBytes:  m.ELFSizeBytes,
+		CompilerPath:  m.CompilerPath,
+		BuiltAtUTC:    m.BuiltAtUTC,
+		SourceCount:   len(m.Sources),
+	}
+	if includeSources && len(m.Sources) > 0 {
+		summary.Sources = make([]artifacts.SourceFileDigest, len(m.Sources))
+		copy(summary.Sources, m.Sources)
+	}
+	return summary
 }
 
 // CompileOutput summarizes compilation, manifest recording, and Flash/RAM memory usage.
 type CompileOutput struct {
-	Success      bool                     `json:"success"`
-	FQBN         string                   `json:"fqbn"`
-	SketchPath   string                   `json:"sketch_path"`
-	BuildPath    string                   `json:"build_path"`
-	CompilerOut  string                   `json:"compiler_out,omitempty"`
-	CompilerErr  string                   `json:"compiler_err,omitempty"`
-	CompilerPath string                   `json:"compiler_path,omitempty"`
-	DurationMS   int64                    `json:"duration_ms"`
-	Manifest     *artifacts.BuildManifest `json:"manifest,omitempty"`
-	Memory       *memreport.Snapshot      `json:"memory,omitempty"`
-	Warnings     []string                 `json:"warnings,omitempty"`
+	Success      bool                    `json:"success"`
+	FQBN         string                  `json:"fqbn"`
+	SketchPath   string                  `json:"sketch_path"`
+	BuildPath    string                  `json:"build_path"`
+	CompilerOut  string                  `json:"compiler_out,omitempty"`
+	CompilerErr  string                  `json:"compiler_err,omitempty"`
+	CompilerPath string                  `json:"compiler_path,omitempty"`
+	DurationMS   int64                   `json:"duration_ms"`
+	Manifest     *CompileManifestSummary `json:"manifest,omitempty"`
+	Memory       *memreport.Snapshot     `json:"memory,omitempty"`
+	Warnings     []string                `json:"warnings,omitempty"`
 }
 
 // SketchCompile validates inputs, compiles a sketch, records the build manifest,
@@ -421,6 +678,12 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 		return nil, err
 	}
 
+	unlock, err := s.buildLocks.lock(ctx, buildAbs)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	res, err := s.cli.Compile(ctx, arduino.CompileRequest{
 		SketchDir:      sketchAbs,
 		FQBN:           in.FQBN,
@@ -439,13 +702,16 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 		FQBN:         res.FQBN,
 		SketchPath:   res.SketchDir,
 		BuildPath:    res.BuildPath,
-		CompilerOut:  res.CompilerOut,
 		CompilerErr:  res.CompilerErr,
 		CompilerPath: res.CompilerPath,
 		DurationMS:   res.Duration.Milliseconds(),
 	}
 	if !res.Success {
+		out.CompilerOut = res.CompilerOut
 		return out, nil
+	}
+	if in.Verbose {
+		out.CompilerOut = res.CompilerOut
 	}
 
 	manifest, manErr := s.artifacts.RecordManifest(ctx, artifacts.RecordManifestRequest{
@@ -460,7 +726,7 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 		}
 		out.Warnings = append(out.Warnings, fmt.Sprintf("build manifest not recorded: %v", manErr))
 	} else {
-		out.Manifest = manifest
+		out.Manifest = summarizeManifest(manifest, in.Verbose)
 	}
 
 	sections := make([]memreport.SectionSize, len(res.Sections))

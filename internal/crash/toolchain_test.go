@@ -328,3 +328,82 @@ func TestNewCachedDataDirProvider_CachesSuccessSkipsErrorsAndExpires(t *testing.
 		t.Fatalf("calls after expiry = %d, want 5", calls)
 	}
 }
+
+func TestPackageToolchainResolver_ProbeArches(t *testing.T) {
+	dataDir := canonicalTempDir(t)
+	pkgRoot := filepath.Join(dataDir, "packages")
+	ext := exeSuffix()
+
+	xtensaBin := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "esp-x32", "2411", "bin", "xtensa-esp-elf-addr2line"+ext), 0o755)
+	riscvBin := createFakeToolchainBin(t, filepath.Join(pkgRoot, "esp32", "tools", "esp-rv32", "2411", "bin", "riscv32-esp-elf-addr2line"+ext), 0o755)
+
+	providerCalls := 0
+	resolver := NewPackageToolchainResolver(DataDirProviderFunc(func(context.Context) (string, error) {
+		providerCalls++
+		return dataDir, nil
+	}))
+
+	arches := []domain.Arch{
+		domain.ArchESP32Xtensa,
+		domain.ArchESP32RISCV,
+		domain.ArchESP8266Xtensa,
+	}
+
+	// Explicit dataDir avoids invoking provider.
+	results := resolver.ProbeArches(context.Background(), dataDir, arches)
+	if providerCalls != 0 {
+		t.Fatalf("providerCalls = %d, want 0 when dataDir provided", providerCalls)
+	}
+	if len(results) != 3 {
+		t.Fatalf("len(results) = %d, want 3", len(results))
+	}
+	if results[0].Arch != domain.ArchESP32Xtensa || results[0].Err != nil || results[0].Resolution == nil || results[0].Resolution.Addr2LinePath != xtensaBin {
+		t.Fatalf("results[0] = %+v, want found %q", results[0], xtensaBin)
+	}
+	if results[1].Arch != domain.ArchESP32RISCV || results[1].Err != nil || results[1].Resolution == nil || results[1].Resolution.Addr2LinePath != riscvBin {
+		t.Fatalf("results[1] = %+v, want found %q", results[1], riscvBin)
+	}
+	if results[2].Arch != domain.ArchESP8266Xtensa || !domain.IsCode(results[2].Err, domain.ErrToolchainNotFound) || results[2].Resolution != nil {
+		t.Fatalf("results[2] = %+v, want ErrToolchainNotFound", results[2])
+	}
+
+	// Empty dataDir resolves via provider once for all arches.
+	results = resolver.ProbeArches(context.Background(), "", arches)
+	if providerCalls != 1 {
+		t.Fatalf("providerCalls = %d, want 1 when dataDir empty", providerCalls)
+	}
+	if results[0].Err != nil || results[1].Err != nil || !domain.IsCode(results[2].Err, domain.ErrToolchainNotFound) {
+		t.Fatalf("unexpected fallback results: %+v", results)
+	}
+
+	// Missing packages dir cleanly returns ErrToolchainNotFound for every requested arch.
+	emptyDir := canonicalTempDir(t)
+	missingResults := resolver.ProbeArches(context.Background(), emptyDir, arches)
+	if len(missingResults) != 3 {
+		t.Fatalf("len(missingResults) = %d, want 3", len(missingResults))
+	}
+	for i, res := range missingResults {
+		if res.Arch != arches[i] || res.Resolution != nil || !domain.IsCode(res.Err, domain.ErrToolchainNotFound) {
+			t.Errorf("missingResults[%d] = %+v, want ErrToolchainNotFound for %q", i, res, arches[i])
+		}
+	}
+
+	// Canceled ctx returns context.Canceled for every requested arch without invoking provider.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	providerCalls = 0
+	canceledResults := resolver.ProbeArches(canceledCtx, "", arches)
+	if providerCalls != 0 {
+		t.Fatalf("providerCalls on canceled ctx = %d, want 0", providerCalls)
+	}
+	for i, res := range canceledResults {
+		if res.Arch != arches[i] || res.Resolution != nil || !errors.Is(res.Err, context.Canceled) {
+			t.Errorf("canceledResults[%d] = %+v, want context.Canceled", i, res)
+		}
+	}
+
+	// Empty arches slice returns empty slice.
+	if got := resolver.ProbeArches(context.Background(), dataDir, nil); len(got) != 0 {
+		t.Fatalf("ProbeArches(nil) = %+v, want empty", got)
+	}
+}

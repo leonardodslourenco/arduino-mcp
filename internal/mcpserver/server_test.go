@@ -467,10 +467,10 @@ func TestServer_DefaultVersion(t *testing.T) {
 	}
 	initRes := session.InitializeResult()
 	if initRes == nil || initRes.ServerInfo == nil {
-		t.Fatalf("InitializeResult().ServerInfo = nil, want version %q", "1.0.0")
+		t.Fatalf("InitializeResult().ServerInfo = nil, want version %q", "1.1.0")
 	}
-	if initRes.ServerInfo.Version != "1.0.0" {
-		t.Errorf("ServerInfo.Version = %q, want %q", initRes.ServerInfo.Version, "1.0.0")
+	if initRes.ServerInfo.Version != "1.1.0" {
+		t.Errorf("ServerInfo.Version = %q, want %q", initRes.ServerInfo.Version, "1.1.0")
 	}
 
 	_ = session.Close()
@@ -479,5 +479,102 @@ func TestServer_DefaultVersion(t *testing.T) {
 	case <-serverDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not shut down cleanly")
+	}
+}
+
+func TestServer_ToolAnnotations(t *testing.T) {
+	srv, err := New(&fakeService{}, Options{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- srv.Run(ctx, &mcp.IOTransport{Reader: c2sR, Writer: s2cW})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "annotations-test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: s2cR, Writer: c2sW}, nil)
+	if err != nil {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+		t.Fatalf("client.Connect() error = %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		_ = c2sW.Close()
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not shut down cleanly")
+		}
+	}()
+
+	listRes, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools() error = %v", err)
+	}
+
+	type wantAnnot struct {
+		readOnly    bool
+		destructive bool
+		idempotent  bool
+		openWorld   bool
+	}
+	want := map[string]wantAnnot{
+		"doctor_environment_check": {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"board_list":               {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"serial_monitor_read":      {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"serial_diagnose":          {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"crash_decode":             {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"memory_report":            {readOnly: false, destructive: false, idempotent: true, openWorld: false},
+		"sketch_compile":           {readOnly: false, destructive: false, idempotent: true, openWorld: false},
+		"sketch_upload":            {readOnly: false, destructive: true, idempotent: false, openWorld: false},
+		"serial_monitor_start":     {readOnly: false, destructive: false, idempotent: false, openWorld: false},
+		"serial_monitor_stop":      {readOnly: false, destructive: false, idempotent: true, openWorld: false},
+	}
+
+	if len(listRes.Tools) != len(want) {
+		t.Fatalf("len(Tools) = %d, want %d", len(listRes.Tools), len(want))
+	}
+
+	seen := make(map[string]bool, len(want))
+	for _, tool := range listRes.Tools {
+		exp, ok := want[tool.Name]
+		if !ok {
+			t.Errorf("unexpected tool %q", tool.Name)
+			continue
+		}
+		seen[tool.Name] = true
+		if tool.Annotations == nil {
+			t.Errorf("tool %q: Annotations is nil", tool.Name)
+			continue
+		}
+		if tool.Annotations.ReadOnlyHint != exp.readOnly {
+			t.Errorf("tool %q: ReadOnlyHint = %v, want %v", tool.Name, tool.Annotations.ReadOnlyHint, exp.readOnly)
+		}
+		if tool.Annotations.DestructiveHint == nil {
+			t.Errorf("tool %q: DestructiveHint is nil", tool.Name)
+		} else if *tool.Annotations.DestructiveHint != exp.destructive {
+			t.Errorf("tool %q: DestructiveHint = %v, want %v", tool.Name, *tool.Annotations.DestructiveHint, exp.destructive)
+		}
+		if tool.Annotations.IdempotentHint != exp.idempotent {
+			t.Errorf("tool %q: IdempotentHint = %v, want %v", tool.Name, tool.Annotations.IdempotentHint, exp.idempotent)
+		}
+		if tool.Annotations.OpenWorldHint == nil {
+			t.Errorf("tool %q: OpenWorldHint is nil", tool.Name)
+		} else if *tool.Annotations.OpenWorldHint != exp.openWorld {
+			t.Errorf("tool %q: OpenWorldHint = %v, want %v", tool.Name, *tool.Annotations.OpenWorldHint, exp.openWorld)
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("missing expected tool %q", name)
+		}
 	}
 }
