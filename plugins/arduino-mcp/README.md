@@ -1,48 +1,59 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="Arduino MCP logo" width="48" height="48" />
+
 # Arduino MCP Plugin
 
-Antigravity plugin bundling the `arduino-mcp` stdio MCP server (`v1.2.0`), operational skills, and safety rules for Arduino build triage, Flash/RAM reporting, exclusive bidirectional serial port monitoring, and ESP32/ESP8266 crash decoding.
+Antigravity plugin bundling the `arduino-mcp` stdio MCP server (`v1.2.0`), operational skills, and safety rules.
 
-## Prerequisites
+See the main [repository README](../../README.md) for architecture, workflows, security guarantees, and full technical reference.
 
-- `arduino-cli` v1.x installed (auto-discovered from `PATH`, bundled Arduino IDE 2, or standard user bin directories — or set explicitly via `ARDUINO_MCP_CLI_PATH`)
-- Matching board cores installed (e.g., `arduino-cli core install esp32:esp32`, `esp8266:esp8266`) for compilation and `addr2line` crash symbolication
-- Go `1.25+` *(only if building/installing from source)*
+</div>
 
-## Install the Binary onto `PATH`
+---
 
-**Pre-built binary:** Download the archive for your OS/architecture and verify `checksums.txt` from [GitHub Releases](https://github.com/leonardodslourenco/arduino-mcp/releases), then place `arduino-mcp` on `PATH`.
+## Quick Setup
 
-**Via Go:**
+### Prerequisites
+
+- `arduino-cli` v1.x installed (auto-discovered from `PATH`, bundled Arduino IDE 2, or standard user bin directories — or set via `ARDUINO_MCP_CLI_PATH`).
+- Matching board cores (e.g. `arduino-cli core install esp32:esp32`, `esp8266:esp8266`) for compiling and `addr2line` crash symbolication.
+- Go `1.25+` *(only if building/installing from source)*.
+
+### 1. Install the Binary onto `PATH`
+
+Download the pre-built archive and verify `checksums.txt` from [GitHub Releases](https://github.com/leonardodslourenco/arduino-mcp/releases), or install via Go:
 
 ```bash
-go install ./cmd/arduino-mcp
+go install github.com/leonardodslourenco/arduino-mcp/cmd/arduino-mcp@latest
 ```
 
-Or build a standalone `CGO_ENABLED=0` binary (~9.3 MiB stripped on `windows/amd64`) and place it on your `PATH`:
+<details>
+<summary><strong>Build from source (<code>CGO_ENABLED=0</code>, ~9.3 MiB stripped on <code>windows/amd64</code>)</strong></summary>
+
+**Linux / macOS:**
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./bin/arduino-mcp ./cmd/arduino-mcp
 ```
 
-On Windows:
+**Windows (PowerShell):**
 
 ```powershell
 $env:CGO_ENABLED = "0"
 go build -trimpath -ldflags="-s -w" -o .\bin\arduino-mcp.exe .\cmd\arduino-mcp
 ```
 
-## Configuration (Environment Variables)
+</details>
 
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `ARDUINO_MCP_WORKSPACE` | MCP `roots/list` or `cwd` | One or more workspace roots confining sketches, builds, manifests, and memory snapshots (`;` Windows, `:` Unix). Pins roots and disables MCP `roots/list` updates when set. |
-| `ARDUINO_MCP_EXTRA_BUILD_ROOTS` | *(empty)* | Optional OS path-list separated (`;` Windows, `:` Unix) read-only external build directories. |
-| `ARDUINO_MCP_CLI_PATH` | *(auto-discovered)* | Optional explicit path or command name for `arduino-cli` v1. When unset, safely auto-discovers via `PATH` → Arduino IDE 2 → user bin directories. |
-| `ARDUINO_MCP_LOG_LEVEL` | `info` | Structured JSON log level on `stderr` (`debug`, `info`, `warn`, `error`). |
-| `ARDUINO_MCP_MEM_WARN_PCT` | `80` | Flash/RAM utilization warning threshold percentage `(0, 100]`. |
-| `ARDUINO_MCP_MEM_CRITICAL_PCT` | `90` | Flash/RAM utilization critical threshold percentage `(0, 100]`. |
+### 2. Verify & Connect
 
-## Validate the Plugin Bundle
+```bash
+arduino-mcp doctor
+arduino-mcp init --client antigravity
+```
+
+### 3. Validate the Plugin Bundle
 
 When the Antigravity CLI (`agy`) is installed:
 
@@ -50,17 +61,32 @@ When the Antigravity CLI (`agy`) is installed:
 agy plugin validate --strict ./plugins/arduino-mcp
 ```
 
-## Included Tools (12)
+---
 
-- `doctor_environment_check`
-- `board_list`
-- `sketch_compile`
-- `sketch_upload`
-- `serial_monitor_start`
-- `serial_monitor_read`
-- `serial_monitor_write`
-- `serial_monitor_reset`
-- `serial_monitor_stop`
-- `serial_diagnose`
-- `crash_decode`
-- `memory_report`
+## What's Included
+
+- **Server config:** [`mcp_config.json`](mcp_config.json) (launches `arduino-mcp` over stdio from `PATH`).
+- **Rules:** [`rules/AGENTS.md`](rules/AGENTS.md) — non-destructive serial, upload coordination, and ELF freshness rules.
+- **Skills (`skills/`):** `arduino-triage`, `esp-crash-decode`, `serial-port-recovery`.
+
+### MCP Tools (12)
+
+| Area | Tools |
+| :--- | :--- |
+| **Diagnostics & Discovery** | `doctor_environment_check`, `board_list`, `memory_report` |
+| **Build & Upload** | `sketch_compile`, `sketch_upload` |
+| **Serial Monitor** | `serial_monitor_start`, `serial_monitor_read`, `serial_monitor_write`, `serial_monitor_reset`, `serial_monitor_stop` |
+| **Triage & Crashes** | `serial_diagnose`, `crash_decode` |
+
+---
+
+## Configuration
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ARDUINO_MCP_WORKSPACE` | MCP `roots/list` or `cwd` | Workspace root(s) confining sketches, builds, manifests, and memory snapshots (`;` Windows, `:` Unix). Pins roots when set. |
+| `ARDUINO_MCP_EXTRA_BUILD_ROOTS` | *(empty)* | Read-only external build roots (`;` Windows, `:` Unix). |
+| `ARDUINO_MCP_CLI_PATH` | *(auto-discovered)* | Explicit path or command name for `arduino-cli` v1. |
+| `ARDUINO_MCP_LOG_LEVEL` | `info` | Structured JSON log level on `stderr` (`debug`, `info`, `warn`, `error`). |
+| `ARDUINO_MCP_MEM_WARN_PCT` | `80` | Flash/RAM utilization warning threshold `(0, 100]`. |
+| `ARDUINO_MCP_MEM_CRITICAL_PCT` | `90` | Flash/RAM utilization critical threshold `(0, 100]`. |
