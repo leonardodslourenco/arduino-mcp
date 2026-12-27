@@ -4,6 +4,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-blue)](#quick-start)
+[![M8ven Score](https://m8ven.ai/badge/mcp/leonardodslourenco-arduino-mcp-x92n82?v=352deb5876372b731440fbf24935d86d)](https://m8ven.ai/mcp/leonardodslourenco-arduino-mcp-x92n82?s=readme)
 
 A lightweight, pure-Go (`CGO_ENABLED=0`) **Model Context Protocol (MCP) stdio server**, embedded diagnostics engine, and **Antigravity plugin** for `arduino-cli` v1 (Arduino AVR, ESP32 Xtensa/RISC-V, and ESP8266).
 
