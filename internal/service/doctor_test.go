@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -312,7 +314,7 @@ func TestDoctorEnvironmentCheck(t *testing.T) {
 	h.cli.coreListFn = func(context.Context) ([]arduino.InstalledCore, error) {
 		return nil, domain.NewError(domain.ErrInternal, "core list exploded", "")
 	}
-	outCoreErr, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	outCoreErr, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{Refresh: true})
 	if err != nil {
 		t.Fatalf("DoctorEnvironmentCheck(core list error) unexpected error = %v", err)
 	}
@@ -325,7 +327,7 @@ func TestDoctorEnvironmentCheck(t *testing.T) {
 	h.cli.versionFn = func(context.Context) (*arduino.VersionInfo, error) {
 		return nil, domain.NewError(domain.ErrCLINotFound, "arduino-cli missing", "Install arduino-cli.")
 	}
-	out2, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	out2, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{Refresh: true})
 	if err != nil {
 		t.Fatalf("DoctorEnvironmentCheck(missing cli) unexpected error = %v", err)
 	}
@@ -689,4 +691,520 @@ func TestCrashDecode_UsesReadLatestWindow(t *testing.T) {
 	if out.Source != "serial_buffer" || !strings.Contains(h.crash.lastReq.CrashLog, "LATEST_CRASH_MARKER") {
 		t.Fatalf("expected ReadLatest to include newest marker, got len=%d", len(h.crash.lastReq.CrashLog))
 	}
+}
+
+func TestSketchCompile_TokenEfficiency(t *testing.T) {
+	h := newTestHarness(t)
+	if err := os.WriteFile(filepath.Join(h.sketchDir, "helper.h"), []byte("#pragma once\nint foo();\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const rawCompilerOut = "Sketch uses 250000 bytes (19%) of program storage space. Maximum is 1310720 bytes.\nGlobal variables use 21000 bytes (6%) of dynamic memory, leaving 306680 bytes for local variables. Maximum is 327680 bytes.\n"
+	const rawCompilerErr = "warning: unused variable 'x'\n"
+
+	compileSuccess := true
+	h.cli.compileFn = func(_ context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error) {
+		if err := os.MkdirAll(req.BuildPath, 0o755); err != nil {
+			return nil, err
+		}
+		if compileSuccess {
+			elf := filepath.Join(req.BuildPath, "blink.ino.elf")
+			if err := os.WriteFile(elf, append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, 32)...), 0o644); err != nil {
+				return nil, err
+			}
+		}
+		// Leave Sections empty so memory report MUST parse rawCompilerOut via regex fallback.
+		return &arduino.CompileResult{
+			Success:     compileSuccess,
+			FQBN:        req.FQBN,
+			SketchDir:   req.SketchDir,
+			BuildPath:   req.BuildPath,
+			CompilerOut: rawCompilerOut,
+			CompilerErr: rawCompilerErr,
+		}, nil
+	}
+
+	// 1. Compact default (Verbose: false) on success.
+	compact, err := h.svc.SketchCompile(context.Background(), CompileInput{
+		SketchPath: h.sketchDir,
+		FQBN:       "esp32:esp32:esp32",
+	})
+	if err != nil {
+		t.Fatalf("SketchCompile(compact) error = %v", err)
+	}
+	if !compact.Success || compact.Manifest == nil || compact.Memory == nil {
+		t.Fatalf("unexpected compact output: %+v", compact)
+	}
+	if compact.Manifest.SourceCount != 2 || len(compact.Manifest.Sources) != 0 {
+		t.Fatalf("compact manifest source_count=%d sources=%v, want 2 / empty", compact.Manifest.SourceCount, compact.Manifest.Sources)
+	}
+	if compact.CompilerOut != "" {
+		t.Fatalf("expected empty CompilerOut on compact success, got %q", compact.CompilerOut)
+	}
+	if compact.CompilerErr != rawCompilerErr {
+		t.Fatalf("CompilerErr = %q, want %q", compact.CompilerErr, rawCompilerErr)
+	}
+	if compact.Memory.Flash.UsedBytes != 250000 || compact.Memory.RAM.UsedBytes != 21000 {
+		t.Fatalf("expected memory parsed via regex fallback from full CompilerOut, got %+v", compact.Memory)
+	}
+
+	rawJSON, err := json.Marshal(compact)
+	if err != nil {
+		t.Fatalf("json.Marshal(compact): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(compact): %v", err)
+	}
+	if _, exists := decoded["compiler_out"]; exists {
+		t.Fatalf("compact JSON must omit compiler_out, got %s", rawJSON)
+	}
+	manifestMap, ok := decoded["manifest"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected manifest object in compact JSON, got %s", rawJSON)
+	}
+	if _, exists := manifestMap["sources"]; exists {
+		t.Fatalf("compact manifest JSON must omit sources, got %s", rawJSON)
+	}
+	if sc, ok := manifestMap["source_count"].(float64); !ok || int(sc) != 2 {
+		t.Fatalf("compact manifest source_count = %v, want 2", manifestMap["source_count"])
+	}
+
+	// Verify full manifest on disk still contains all sources with SHA-256 hashes.
+	diskBytes, err := os.ReadFile(filepath.Join(compact.BuildPath, artifacts.ManifestFilename))
+	if err != nil {
+		t.Fatalf("ReadFile(disk manifest): %v", err)
+	}
+	var diskManifest artifacts.BuildManifest
+	if err := json.Unmarshal(diskBytes, &diskManifest); err != nil {
+		t.Fatalf("Unmarshal(disk manifest): %v", err)
+	}
+	if len(diskManifest.Sources) != 2 {
+		t.Fatalf("disk manifest sources len = %d, want 2", len(diskManifest.Sources))
+	}
+	for _, src := range diskManifest.Sources {
+		if len(src.SHA256) != 64 {
+			t.Errorf("disk manifest source %q has invalid SHA256 %q", src.RelPath, src.SHA256)
+		}
+	}
+
+	// 2. Verbose: true includes both manifest.sources and compiler_out.
+	verbose, err := h.svc.SketchCompile(context.Background(), CompileInput{
+		SketchPath: h.sketchDir,
+		FQBN:       "esp32:esp32:esp32",
+		Verbose:    true,
+	})
+	if err != nil {
+		t.Fatalf("SketchCompile(verbose) error = %v", err)
+	}
+	if verbose.CompilerOut != rawCompilerOut {
+		t.Fatalf("verbose CompilerOut = %q, want %q", verbose.CompilerOut, rawCompilerOut)
+	}
+	if verbose.Manifest == nil || verbose.Manifest.SourceCount != 2 || len(verbose.Manifest.Sources) != 2 {
+		t.Fatalf("verbose manifest = %+v, want source_count=2 and 2 sources", verbose.Manifest)
+	}
+
+	// 3. Failure (Success: false) preserves full compiler_out and compiler_err even when Verbose: false.
+	compileSuccess = false
+	failed, err := h.svc.SketchCompile(context.Background(), CompileInput{
+		SketchPath: h.sketchDir,
+		FQBN:       "esp32:esp32:esp32",
+		Verbose:    false,
+	})
+	if err != nil {
+		t.Fatalf("SketchCompile(failed) unexpected error = %v", err)
+	}
+	if failed.Success {
+		t.Fatal("expected Success=false")
+	}
+	if failed.CompilerOut != rawCompilerOut || failed.CompilerErr != rawCompilerErr {
+		t.Fatalf("failed compile must preserve compiler_out and compiler_err, got out=%q err=%q", failed.CompilerOut, failed.CompilerErr)
+	}
+}
+
+func TestDoctorEnvironmentCheck_MetadataCacheAndRefresh(t *testing.T) {
+	h := newTestHarness(t)
+	dataDir := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	xtensaBin := filepath.Join(dataDir, "packages", "esp32", "tools", "esp-x32", "2411", "bin", "xtensa-esp-elf-addr2line"+ext)
+	if err := os.MkdirAll(filepath.Dir(xtensaBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(xtensaBin, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu         sync.Mutex
+		verCalls   int
+		cfgCalls   int
+		coreCalls  int
+		curVer     = "1.1.1"
+		curCoreID  = "esp32:esp32"
+		failVer    error
+		failCore   error
+		failConfig error
+	)
+	h.cli.versionFn = func(context.Context) (*arduino.VersionInfo, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		verCalls++
+		if failVer != nil {
+			return nil, failVer
+		}
+		return &arduino.VersionInfo{Application: "arduino-cli", VersionString: curVer}, nil
+	}
+	h.cli.configDumpFn = func(context.Context) (*arduino.ConfigDumpResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cfgCalls++
+		if failConfig != nil {
+			return nil, failConfig
+		}
+		return &arduino.ConfigDumpResult{DataDir: dataDir}, nil
+	}
+	h.cli.coreListFn = func(context.Context) ([]arduino.InstalledCore, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		coreCalls++
+		if failCore != nil {
+			return nil, failCore
+		}
+		return []arduino.InstalledCore{{ID: curCoreID, InstalledVersion: "3.1.0"}}, nil
+	}
+
+	// 1. Initial errors are NOT cached.
+	failVer = errors.New("boom version")
+	failCore = errors.New("boom cores")
+	failConfig = errors.New("boom config")
+	outErr, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if err != nil || outErr.OK || len(outErr.Issues) != 3 {
+		t.Fatalf("expected 3 issues on initial error, got out=%+v err=%v", outErr, err)
+	}
+
+	failVer, failCore, failConfig = nil, nil, nil
+	out1, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if err != nil || !out1.OK {
+		t.Fatalf("expected retry to succeed (errors must not be cached), got out=%+v err=%v", out1, err)
+	}
+	if verCalls != 2 || cfgCalls != 2 || coreCalls != 2 {
+		t.Fatalf("calls after retry = (%d,%d,%d), want (2,2,2)", verCalls, cfgCalls, coreCalls)
+	}
+	if out1.ToolchainProbes[0].Status != "found" || out1.ToolchainProbes[1].Status != "not_installed" {
+		t.Fatalf("unexpected toolchain probes: %+v", out1.ToolchainProbes)
+	}
+
+	// Mutate returned slice — must NOT corrupt cached copy.
+	out1.InstalledCores[0].ID = "MUTATED"
+
+	// 2. Cache hit within TTL (advance clock by 15s < 30s default TTL).
+	h.clock.mu.Lock()
+	h.clock.now = h.clock.now.Add(15 * time.Second)
+	h.clock.mu.Unlock()
+	curVer = "9.9.9"
+	curCoreID = "changed:core"
+
+	out2, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if err != nil || !out2.OK {
+		t.Fatalf("cache hit call failed: out=%+v err=%v", out2, err)
+	}
+	if verCalls != 2 || cfgCalls != 2 || coreCalls != 2 {
+		t.Fatalf("expected cache hit (2,2,2), got (%d,%d,%d)", verCalls, cfgCalls, coreCalls)
+	}
+	if out2.CLIVersion != "1.1.1" {
+		t.Fatalf("cached CLIVersion = %q, want 1.1.1", out2.CLIVersion)
+	}
+	if len(out2.InstalledCores) != 1 || out2.InstalledCores[0].ID != "esp32:esp32" {
+		t.Fatalf("cached InstalledCores corrupted by caller mutation: %+v", out2.InstalledCores)
+	}
+
+	// 3. Failed Refresh: true reports error without overwriting unexpired cached entry.
+	failVer = errors.New("refresh failed")
+	outRefreshFail, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{Refresh: true})
+	if err != nil || outRefreshFail.OK || len(outRefreshFail.Issues) != 1 {
+		t.Fatalf("expected 1 issue on failed refresh, got out=%+v err=%v", outRefreshFail, err)
+	}
+	failVer = nil
+	outAfterFail, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if err != nil || !outAfterFail.OK || outAfterFail.CLIVersion != "1.1.1" {
+		t.Fatalf("expected unexpired cache preserved after failed refresh, got %+v err=%v", outAfterFail, err)
+	}
+
+	// 4. Successful Refresh: true bypasses cache and updates it.
+	curVer = "1.2.0"
+	curCoreID = "esp8266:esp8266"
+	outRefreshed, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{Refresh: true})
+	if err != nil || !outRefreshed.OK {
+		t.Fatalf("Refresh call failed: out=%+v err=%v", outRefreshed, err)
+	}
+	if outRefreshed.CLIVersion != "1.2.0" || outRefreshed.InstalledCores[0].ID != "esp8266:esp8266" {
+		t.Fatalf("unexpected refreshed metadata: %+v", outRefreshed)
+	}
+
+	// 5. TTL expiry re-queries CLI.
+	h.clock.mu.Lock()
+	h.clock.now = h.clock.now.Add(31 * time.Second)
+	h.clock.mu.Unlock()
+	curVer = "1.3.0"
+	mu.Lock()
+	beforeVer, beforeCfg, beforeCore := verCalls, cfgCalls, coreCalls
+	mu.Unlock()
+	outExpired, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if err != nil || !outExpired.OK {
+		t.Fatalf("post-expiry call failed: out=%+v err=%v", outExpired, err)
+	}
+	if outExpired.CLIVersion != "1.3.0" {
+		t.Fatalf("expected post-expiry CLIVersion=1.3.0, got %q", outExpired.CLIVersion)
+	}
+	if verCalls != beforeVer+1 || cfgCalls != beforeCfg+1 || coreCalls != beforeCore+1 {
+		t.Fatalf("expected +1 call after expiry, got (%d,%d,%d) vs (%d,%d,%d)", verCalls, cfgCalls, coreCalls, beforeVer, beforeCfg, beforeCore)
+	}
+
+	// 6. Concurrent calls are race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		refresh := i%4 == 0
+		go func() {
+			defer wg.Done()
+			if _, callErr := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{Refresh: refresh}); callErr != nil {
+				t.Errorf("concurrent DoctorEnvironmentCheck failed: %v", callErr)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 7. Negative MetadataCacheTTL disables caching.
+	wsGuard, _ := fsguard.NewWorkspaceGuard(h.ws)
+	extraGuard, _ := fsguard.NewReadOnlyRootGuard(h.extra)
+	serial := serialmon.NewPortCoordinator(h.opener, serialmon.WithClock(h.clock))
+	mem, _ := memreport.NewReporter(wsGuard, []*fsguard.ReadOnlyRootGuard{extraGuard}, h.clock, memreport.Config{})
+	art := artifacts.NewResolver(wsGuard, []*fsguard.ReadOnlyRootGuard{extraGuard}, h.clock)
+	uncachedSvc, err := NewDoctorService(Deps{
+		CLI:              h.cli,
+		Artifacts:        art,
+		Crash:            h.crash,
+		Serial:           serial,
+		Memory:           mem,
+		Workspace:        wsGuard,
+		ExtraRoots:       []*fsguard.ReadOnlyRootGuard{extraGuard},
+		Clock:            h.clock,
+		MetadataCacheTTL: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	verCalls = 0
+	mu.Unlock()
+	_, _ = uncachedSvc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	_, _ = uncachedSvc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if verCalls != 2 {
+		t.Fatalf("uncached MetadataCacheTTL=-1 verCalls = %d, want 2", verCalls)
+	}
+}
+
+func TestSketchCompile_BuildPathLocking(t *testing.T) {
+	t.Run("same build_path serializes", func(t *testing.T) {
+		h := newTestHarness(t)
+		buildDir := filepath.Join(h.ws, "shared-build")
+
+		var (
+			inFlight    atomic.Int32
+			maxInFlight atomic.Int32
+			firstEnter  = make(chan struct{}, 1)
+			release     = make(chan struct{})
+		)
+		var once sync.Once
+		h.cli.compileFn = func(_ context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			once.Do(func() {
+				firstEnter <- struct{}{}
+				<-release
+			})
+			time.Sleep(25 * time.Millisecond)
+			inFlight.Add(-1)
+			if err := os.MkdirAll(req.BuildPath, 0o755); err != nil {
+				return nil, err
+			}
+			elf := filepath.Join(req.BuildPath, "blink.ino.elf")
+			if err := os.WriteFile(elf, append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, 32)...), 0o644); err != nil {
+				return nil, err
+			}
+			return &arduino.CompileResult{
+				Success:   true,
+				FQBN:      req.FQBN,
+				SketchDir: req.SketchDir,
+				BuildPath: req.BuildPath,
+				Sections: []arduino.SectionSize{
+					{Name: "text", Size: 1000, MaxSize: 10000},
+					{Name: "data", Size: 100, MaxSize: 1000},
+				},
+			}, nil
+		}
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err := h.svc.SketchCompile(context.Background(), CompileInput{
+				SketchPath: h.sketchDir,
+				FQBN:       "esp32:esp32:esp32",
+				BuildPath:  buildDir,
+			})
+			errs <- err
+		}()
+		<-firstEnter
+		go func() {
+			defer wg.Done()
+			_, err := h.svc.SketchCompile(context.Background(), CompileInput{
+				SketchPath: h.sketchDir,
+				FQBN:       "esp32:esp32:esp32",
+				BuildPath:  buildDir,
+			})
+			errs <- err
+		}()
+		// Give second goroutine time to block on the lock.
+		time.Sleep(40 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("SketchCompile error = %v", err)
+			}
+		}
+		if got := maxInFlight.Load(); got != 1 {
+			t.Fatalf("max concurrent compiles on same build_path = %d, want 1", got)
+		}
+		h.svc.buildLocks.mu.Lock()
+		remaining := len(h.svc.buildLocks.entries)
+		h.svc.buildLocks.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("leaked buildLocks entries = %d, want 0", remaining)
+		}
+	})
+
+	t.Run("different build_paths run in parallel", func(t *testing.T) {
+		h := newTestHarness(t)
+		buildA := filepath.Join(h.ws, "build-a")
+		buildB := filepath.Join(h.ws, "build-b")
+
+		var arrived atomic.Int32
+		bothInside := make(chan struct{})
+		h.cli.compileFn = func(_ context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error) {
+			if arrived.Add(1) == 2 {
+				close(bothInside)
+			}
+			select {
+			case <-bothInside:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("timed out waiting for parallel compile on distinct build_path")
+			}
+			return &arduino.CompileResult{
+				Success:   false,
+				FQBN:      req.FQBN,
+				SketchDir: req.SketchDir,
+				BuildPath: req.BuildPath,
+			}, nil
+		}
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for _, bp := range []string{buildA, buildB} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := h.svc.SketchCompile(context.Background(), CompileInput{
+					SketchPath: h.sketchDir,
+					FQBN:       "esp32:esp32:esp32",
+					BuildPath:  bp,
+				})
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("parallel SketchCompile error = %v", err)
+			}
+		}
+	})
+
+	t.Run("waiter respects context cancellation without leaking lock", func(t *testing.T) {
+		h := newTestHarness(t)
+		buildDir := filepath.Join(h.ws, "cancel-build")
+
+		holderEntered := make(chan struct{})
+		holderRelease := make(chan struct{})
+		var firstCall atomic.Bool
+		h.cli.compileFn = func(_ context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error) {
+			if firstCall.CompareAndSwap(false, true) {
+				close(holderEntered)
+				<-holderRelease
+			}
+			return &arduino.CompileResult{
+				Success:   false,
+				FQBN:      req.FQBN,
+				SketchDir: req.SketchDir,
+				BuildPath: req.BuildPath,
+			}, nil
+		}
+
+		holderDone := make(chan error, 1)
+		go func() {
+			_, err := h.svc.SketchCompile(context.Background(), CompileInput{
+				SketchPath: h.sketchDir,
+				FQBN:       "esp32:esp32:esp32",
+				BuildPath:  buildDir,
+			})
+			holderDone <- err
+		}()
+		<-holderEntered
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		_, waitErr := h.svc.SketchCompile(waitCtx, CompileInput{
+			SketchPath: h.sketchDir,
+			FQBN:       "esp32:esp32:esp32",
+			BuildPath:  buildDir,
+		})
+		if waitErr == nil || !errors.Is(waitErr, context.DeadlineExceeded) {
+			t.Fatalf("waiting compile err = %v, want context.DeadlineExceeded", waitErr)
+		}
+
+		close(holderRelease)
+		if err := <-holderDone; err != nil {
+			t.Fatalf("holder compile error = %v", err)
+		}
+
+		h.svc.buildLocks.mu.Lock()
+		remaining := len(h.svc.buildLocks.entries)
+		h.svc.buildLocks.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("leaked buildLocks entries after cancel = %d, want 0", remaining)
+		}
+
+		// Subsequent compile on the same build_path succeeds immediately.
+		nextCtx, nextCancel := context.WithTimeout(context.Background(), time.Second)
+		defer nextCancel()
+		if _, err := h.svc.SketchCompile(nextCtx, CompileInput{
+			SketchPath: h.sketchDir,
+			FQBN:       "esp32:esp32:esp32",
+			BuildPath:  buildDir,
+		}); err != nil {
+			t.Fatalf("subsequent compile after cancel failed: %v", err)
+		}
+	})
 }

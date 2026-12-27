@@ -19,7 +19,7 @@ import (
 const (
 	serverName      = "arduino-mcp"
 	serverTitle     = "Arduino MCP"
-	defaultVersion  = "1.0.0"
+	defaultVersion  = "1.1.0"
 	shutdownTimeout = 5 * time.Second
 )
 
@@ -77,16 +77,66 @@ func New(svc Service, opts Options) (*Server, error) {
 		onShutdown: opts.OnShutdown,
 	}
 
-	registerTool(s, "doctor_environment_check", "Check arduino-cli version, data directory, workspace confinement, active serial sessions, and addr2line toolchains.", svc.DoctorEnvironmentCheck)
-	registerTool(s, "board_list", "List connected boards/ports enriched with active serial monitor ownership state.", svc.BoardList)
-	registerTool(s, "sketch_compile", "Compile an Arduino sketch within the workspace, record its build manifest, and persist Flash/RAM usage.", svc.SketchCompile)
-	registerTool(s, "sketch_upload", "Upload firmware to a serial port with exclusive ownership coordination and optional post-upload monitor resume.", svc.SketchUpload)
-	registerTool(s, "serial_monitor_start", "Start exclusive background serial monitoring on a port using a bounded ring buffer.", svc.SerialMonitorStart)
-	registerTool(s, "serial_monitor_read", "Read buffered serial monitor entries with monotonic cursor metadata.", svc.SerialMonitorRead)
-	registerTool(s, "serial_monitor_stop", "Idempotently stop serial monitoring on a port and release its OS handle.", svc.SerialMonitorStop)
-	registerTool(s, "serial_diagnose", "Run boot-loop, wrong-baud, serial-silence, and crash-marker heuristics on a monitored port.", svc.SerialDiagnose)
-	registerTool(s, "crash_decode", "Parse and symbolicate ESP32/ESP8266 crash dumps from raw text or a monitored port buffer with ELF freshness checks.", svc.CrashDecode)
-	registerTool(s, "memory_report", "Return Flash/RAM usage, threshold status, and build-to-build deltas (cached or compiled on demand).", svc.MemoryReport)
+	registerTool(s, "doctor_environment_check", "Check arduino-cli version, data directory, workspace confinement, active serial sessions, and addr2line toolchains.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.DoctorEnvironmentCheck)
+	registerTool(s, "board_list", "List connected boards/ports enriched with active serial monitor ownership state.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.BoardList)
+	registerTool(s, "sketch_compile", "Compile an Arduino sketch within the workspace, record its build manifest, and persist Flash/RAM usage.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.SketchCompile)
+	registerTool(s, "sketch_upload", "Upload firmware to a serial port with exclusive ownership coordination and optional post-upload monitor resume.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(true),
+		IdempotentHint:  false,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.SketchUpload)
+	registerTool(s, "serial_monitor_start", "Start exclusive background serial monitoring on a port using a bounded ring buffer.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  false,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.SerialMonitorStart)
+	registerTool(s, "serial_monitor_read", "Read buffered serial monitor entries with monotonic cursor metadata.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.SerialMonitorRead)
+	registerTool(s, "serial_monitor_stop", "Idempotently stop serial monitoring on a port and release its OS handle.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.SerialMonitorStop)
+	registerTool(s, "serial_diagnose", "Run boot-loop, wrong-baud, serial-silence, and crash-marker heuristics on a monitored port.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.SerialDiagnose)
+	registerTool(s, "crash_decode", "Parse and symbolicate ESP32/ESP8266 crash dumps from raw text or a monitored port buffer with ELF freshness checks.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.CrashDecode)
+	registerTool(s, "memory_report", "Return Flash/RAM usage, threshold status, and build-to-build deltas (cached or compiled on demand).", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, svc.MemoryReport)
 
 	return s, nil
 }
@@ -115,15 +165,19 @@ func (s *Server) Run(ctx context.Context, transport mcp.Transport) error {
 	return s.mcp.Run(ctx, transport)
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 func registerTool[In any, Out any](
 	s *Server,
 	name string,
 	description string,
+	annotations *mcp.ToolAnnotations,
 	fn func(context.Context, In) (Out, error),
 ) {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        name,
 		Description: description,
+		Annotations: annotations,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (callRes *mcp.CallToolResult, callOut any, callErr error) {
 		defer func() {
 			if r := recover(); r != nil {
