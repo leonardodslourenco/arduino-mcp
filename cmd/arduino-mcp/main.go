@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strconv"
@@ -79,6 +80,9 @@ func resolveVersion(configured string, readBuildInfo func() (*debug.BuildInfo, b
 
 type config struct {
 	Workspace          string
+	Workspaces         []string
+	WorkspaceSource    fsguard.WorkspaceSource
+	WorkspacePinned    bool
 	ExtraBuildRoots    []*fsguard.ReadOnlyRootGuard
 	CLIBinary          string
 	CLIDiscoverySource arduino.CLIDiscoverySource
@@ -90,7 +94,7 @@ func main() {
 	version := resolveVersion(appVersion, debug.ReadBuildInfo)
 	exitCode := dispatch(os.Args[1:], os.Stdout, os.Stderr, cliDeps{
 		version: version,
-		serveFn: func() error {
+		serveFn: func(workspaceFlags []string) error {
 			// ADR-001: Capture the real MCP stdout handle immediately and isolate os.Stdout + stdlib log to stderr.
 			mcpOut := os.Stdout
 			os.Stdout = os.Stderr
@@ -98,7 +102,7 @@ func main() {
 			if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 				fmt.Fprintln(os.Stderr, "arduino-mcp: running in MCP stdio mode; waiting for JSON-RPC on stdin (use --help or 'doctor' for CLI commands).")
 			}
-			return run(mcpOut, version)
+			return run(mcpOut, version, workspaceFlags)
 		},
 	})
 	if exitCode != 0 {
@@ -106,16 +110,20 @@ func main() {
 	}
 }
 
-func initDoctorService(cfg config, logger *slog.Logger) (*service.DoctorService, func(), error) {
-	wsGuard, err := fsguard.NewWorkspaceGuard(cfg.Workspace)
+func initDoctorService(cfg config, logger *slog.Logger) (*service.DoctorService, *fsguard.WorkspaceSet, func(), error) {
+	wsRoots := cfg.Workspaces
+	if len(wsRoots) == 0 && cfg.Workspace != "" {
+		wsRoots = []string{cfg.Workspace}
+	}
+	wsSet, err := fsguard.NewWorkspaceSet(wsRoots, cfg.WorkspaceSource, cfg.WorkspacePinned)
 	if err != nil {
-		return nil, nil, fmt.Errorf("init workspace guard: %w", err)
+		return nil, nil, nil, fmt.Errorf("init workspace set: %w", err)
 	}
 
 	clock := domain.RealClock{}
 	runner := execx.NewOSRunner(clock)
-	cli := arduino.NewCLIAdapter(runner, wsGuard, cfg.CLIBinary, clock)
-	artResolver := artifacts.NewResolver(wsGuard, cfg.ExtraBuildRoots, clock)
+	cli := arduino.NewCLIAdapter(runner, wsSet, cfg.CLIBinary, clock)
+	artResolver := artifacts.NewResolver(wsSet, cfg.ExtraBuildRoots, clock)
 	tcResolver := crash.NewPackageToolchainResolver(crash.NewCachedDataDirProvider(
 		crash.DataDirProviderFunc(func(ctx context.Context) (string, error) {
 			dump, dumpErr := cli.ConfigDump(ctx)
@@ -136,9 +144,9 @@ func initDoctorService(cfg config, logger *slog.Logger) (*service.DoctorService,
 		serialmon.WithClock(clock),
 		serialmon.WithLogger(logger),
 	)
-	memReporter, err := memreport.NewReporter(wsGuard, cfg.ExtraBuildRoots, clock, cfg.MemConfig)
+	memReporter, err := memreport.NewReporter(wsSet, cfg.ExtraBuildRoots, clock, cfg.MemConfig)
 	if err != nil {
-		return nil, nil, fmt.Errorf("init memory reporter: %w", err)
+		return nil, nil, nil, fmt.Errorf("init memory reporter: %w", err)
 	}
 
 	svc, err := service.NewDoctorService(service.Deps{
@@ -147,7 +155,7 @@ func initDoctorService(cfg config, logger *slog.Logger) (*service.DoctorService,
 		Crash:              crashDecoder,
 		Serial:             serialCoord,
 		Memory:             memReporter,
-		Workspace:          wsGuard,
+		Workspace:          wsSet,
 		ExtraRoots:         cfg.ExtraBuildRoots,
 		Clock:              clock,
 		Logger:             logger,
@@ -156,7 +164,7 @@ func initDoctorService(cfg config, logger *slog.Logger) (*service.DoctorService,
 		MemConfig:          cfg.MemConfig,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("init doctor service: %w", err)
+		return nil, nil, nil, fmt.Errorf("init doctor service: %w", err)
 	}
 
 	cleanup := func() {
@@ -166,11 +174,11 @@ func initDoctorService(cfg config, logger *slog.Logger) (*service.DoctorService,
 			logger.Error("service shutdown cleanup returned error", "error", closeErr)
 		}
 	}
-	return svc, cleanup, nil
+	return svc, wsSet, cleanup, nil
 }
 
-func run(mcpOut *os.File, version string) error {
-	cfg, err := loadConfig(os.Getenv, os.Getwd)
+func run(mcpOut *os.File, version string, workspaceFlags []string) error {
+	cfg, err := loadConfigWithFlags(os.Getenv, os.Getwd, arduino.DiscoverCLI, workspaceFlags)
 	if err != nil {
 		return err
 	}
@@ -180,16 +188,17 @@ func run(mcpOut *os.File, version string) error {
 	}))
 	slog.SetDefault(logger)
 
-	svc, cleanup, err := initDoctorService(cfg, logger)
+	svc, wsSet, cleanup, err := initDoctorService(cfg, logger)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
 	srv, err := mcpserver.New(svc, mcpserver.Options{
-		Version:    version,
-		Logger:     logger,
-		OnShutdown: svc.CloseAll,
+		Version:        version,
+		Logger:         logger,
+		WorkspaceRoots: wsSet,
+		OnShutdown:     svc.CloseAll,
 	})
 	if err != nil {
 		return fmt.Errorf("init mcp server: %w", err)
@@ -200,7 +209,10 @@ func run(mcpOut *os.File, version string) error {
 
 	logger.Info("starting arduino-mcp stdio server",
 		"version", version,
-		"workspace", cfg.Workspace,
+		"workspace", wsSet.Root(),
+		"workspaces", wsSet.Roots(),
+		"workspace_source", string(wsSet.Source()),
+		"workspace_pinned", wsSet.IsPinned(),
 		"cli_binary", cfg.CLIBinary,
 		"cli_discovery_source", string(cfg.CLIDiscoverySource),
 		"extra_build_roots", len(cfg.ExtraBuildRoots),
@@ -214,7 +226,7 @@ func run(mcpOut *os.File, version string) error {
 }
 
 func loadConfig(getenv func(string) string, getwd func() (string, error)) (config, error) {
-	return loadConfigWithDiscover(getenv, getwd, arduino.DiscoverCLI)
+	return loadConfigWithFlags(getenv, getwd, arduino.DiscoverCLI, nil)
 }
 
 func loadConfigWithDiscover(
@@ -222,18 +234,59 @@ func loadConfigWithDiscover(
 	getwd func() (string, error),
 	discover func(string) arduino.CLIDiscoveryResult,
 ) (config, error) {
-	ws := strings.TrimSpace(getenv("ARDUINO_MCP_WORKSPACE"))
-	if ws == "" {
+	return loadConfigWithFlags(getenv, getwd, discover, nil)
+}
+
+func loadConfigWithFlags(
+	getenv func(string) string,
+	getwd func() (string, error),
+	discover func(string) arduino.CLIDiscoveryResult,
+	workspaceFlags []string,
+) (config, error) {
+	var (
+		workspaces []string
+		wsSource   fsguard.WorkspaceSource
+		wsPinned   bool
+	)
+	if len(workspaceFlags) > 0 {
+		workspaces = make([]string, 0, len(workspaceFlags))
+		for _, raw := range workspaceFlags {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				return config{}, domain.NewError(
+					domain.ErrValidation,
+					"workspace flag value must not be empty",
+					"Provide a valid directory path for --workspace.",
+				)
+			}
+			workspaces = append(workspaces, trimmed)
+		}
+		wsSource = fsguard.WorkspaceSourceFlag
+		wsPinned = true
+	} else if rawEnv := getenv("ARDUINO_MCP_WORKSPACE"); strings.TrimSpace(rawEnv) != "" {
+		for _, entry := range filepath.SplitList(rawEnv) {
+			if trimmed := strings.TrimSpace(entry); trimmed != "" {
+				workspaces = append(workspaces, trimmed)
+			}
+		}
+		if len(workspaces) > 0 {
+			wsSource = fsguard.WorkspaceSourceEnv
+			wsPinned = true
+		}
+	}
+	if len(workspaces) == 0 {
 		wd, err := getwd()
 		if err != nil {
 			return config{}, domain.WrapError(
 				domain.ErrValidation,
 				"failed to determine current working directory for workspace root",
-				"Set ARDUINO_MCP_WORKSPACE explicitly.",
+				"Set ARDUINO_MCP_WORKSPACE or pass --workspace explicitly.",
 				err,
 			)
 		}
-		ws = wd
+		workspaces = []string{wd}
+		wsSource = fsguard.WorkspaceSourceCWD
+		wsPinned = false
 	}
 
 	extraRoots, err := fsguard.ParseExtraBuildRoots(getenv("ARDUINO_MCP_EXTRA_BUILD_ROOTS"))
@@ -272,7 +325,10 @@ func loadConfigWithDiscover(
 	}
 
 	return config{
-		Workspace:          ws,
+		Workspace:          workspaces[0],
+		Workspaces:         workspaces,
+		WorkspaceSource:    wsSource,
+		WorkspacePinned:    wsPinned,
 		ExtraBuildRoots:    extraRoots,
 		CLIBinary:          cliRes.Path,
 		CLIDiscoverySource: cliRes.Source,

@@ -296,3 +296,44 @@ func TestDefaultBuildPathAndExtraBuildRoots(t *testing.T) {
 		t.Fatalf("ParseExtraBuildRoots(missing) = %v, want ErrValidation", err)
 	}
 }
+
+func TestWorkspaceGuard_ImplementsWorkspaceResolver(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sketch")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := fsguard.NewWorkspaceGuard(root)
+	if err != nil {
+		t.Fatalf("NewWorkspaceGuard failed: %v", err)
+	}
+
+	var resolver fsguard.WorkspaceResolver = guard
+	roots := resolver.Roots()
+	if len(roots) != 1 || roots[0] != guard.Root() {
+		t.Fatalf("Roots() = %v, want [%q]", roots, guard.Root())
+	}
+	// Mutating returned slice must not mutate guard state.
+	roots[0] = "mutated"
+	if resolver.Roots()[0] != guard.Root() {
+		t.Fatalf("Roots() did not return a fresh slice copy")
+	}
+	if resolver.Source() != "" {
+		t.Fatalf("Source() = %q, want empty", resolver.Source())
+	}
+	if !resolver.IsPinned() {
+		t.Fatalf("IsPinned() = false, want true")
+	}
+	owner, err := resolver.OwningGuard(sub)
+	if err != nil || owner != guard {
+		t.Fatalf("OwningGuard(sub) = (%v, %v), want (%v, nil)", owner, err, guard)
+	}
+	ownerRoot, err := resolver.OwningGuard(guard.Root())
+	if err != nil || ownerRoot != guard {
+		t.Fatalf("OwningGuard(root) = (%v, %v), want (%v, nil)", ownerRoot, err, guard)
+	}
+	outside := t.TempDir()
+	if _, err := resolver.OwningGuard(outside); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+		t.Fatalf("OwningGuard(outside) = %v, want ErrWorkspaceEscape", err)
+	}
+}

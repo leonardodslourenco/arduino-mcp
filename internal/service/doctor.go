@@ -37,7 +37,7 @@ type Deps struct {
 	Crash              crash.Decoder
 	Serial             *serialmon.PortCoordinator
 	Memory             *memreport.Reporter
-	Workspace          *fsguard.WorkspaceGuard
+	Workspace          fsguard.WorkspaceResolver
 	ExtraRoots         []*fsguard.ReadOnlyRootGuard
 	Clock              domain.Clock
 	Logger             *slog.Logger
@@ -54,7 +54,7 @@ type DoctorService struct {
 	crash              crash.Decoder
 	serial             *serialmon.PortCoordinator
 	memory             *memreport.Reporter
-	workspace          *fsguard.WorkspaceGuard
+	workspace          fsguard.WorkspaceResolver
 	extraRoots         []*fsguard.ReadOnlyRootGuard
 	clock              domain.Clock
 	logger             *slog.Logger
@@ -335,6 +335,8 @@ type EnvironmentCheckOutput struct {
 	CLIVersion         string                  `json:"cli_version,omitempty"`
 	DataDir            string                  `json:"data_dir,omitempty"`
 	WorkspaceRoot      string                  `json:"workspace_root"`
+	WorkspaceRoots     []string                `json:"workspace_roots,omitempty"`
+	WorkspaceSource    string                  `json:"workspace_source,omitempty"`
 	ExtraBuildRoots    []string                `json:"extra_build_roots,omitempty"`
 	ActiveSessions     int                     `json:"active_sessions"`
 	InstalledCores     []arduino.InstalledCore `json:"installed_cores,omitempty"`
@@ -357,10 +359,18 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, in Environme
 		}
 	}
 
+	wsRoots := s.workspace.Roots()
+	wsRoot := s.workspace.Root()
+	if len(wsRoots) > 0 {
+		wsRoot = wsRoots[0]
+	}
+
 	out := &EnvironmentCheckOutput{
 		CLIBinary:          s.cliBinary,
 		CLIDiscoverySource: s.cliDiscoverySource,
-		WorkspaceRoot:      s.workspace.Root(),
+		WorkspaceRoot:      wsRoot,
+		WorkspaceRoots:     wsRoots,
+		WorkspaceSource:    string(s.workspace.Source()),
 		ExtraBuildRoots:    extraPaths,
 		ActiveSessions:     activeCount,
 	}

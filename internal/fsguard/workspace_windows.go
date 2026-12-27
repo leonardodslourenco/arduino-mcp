@@ -246,3 +246,7 @@ func isNotDirErr(err error) bool {
 func dedupeKey(canonicalPath string) string {
 	return strings.ToLower(canonicalPath)
 }
+
+func isAbsInput(rawPath string) bool {
+	return filepath.VolumeName(rawPath) != "" || strings.HasPrefix(rawPath, `\`) || strings.HasPrefix(rawPath, `/`)
+}

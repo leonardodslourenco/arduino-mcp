@@ -20,12 +20,33 @@ type ResolveOpts struct {
 	AllowRoot  bool
 }
 
+// WorkspaceSource describes where active workspace roots originated.
+type WorkspaceSource string
+
+const (
+	WorkspaceSourceFlag     WorkspaceSource = "flag"
+	WorkspaceSourceEnv      WorkspaceSource = "env"
+	WorkspaceSourceMCPRoots WorkspaceSource = "mcp_roots"
+	WorkspaceSourceCWD      WorkspaceSource = "cwd"
+)
+
 // PathGuard enforces canonical filesystem containment under a fixed root directory.
 type PathGuard interface {
 	Root() string
 	Resolve(rawPath string, opts ResolveOpts) (string, error)
 	Rel(absPath string) (string, error)
 }
+
+// WorkspaceResolver extends PathGuard with multi-root ownership and provenance metadata.
+type WorkspaceResolver interface {
+	PathGuard
+	Roots() []string
+	Source() WorkspaceSource
+	IsPinned() bool
+	OwningGuard(absPath string) (*WorkspaceGuard, error)
+}
+
+var _ WorkspaceResolver = (*WorkspaceGuard)(nil)
 
 type rootGuard struct {
 	canonicalRoot string
@@ -35,6 +56,29 @@ type rootGuard struct {
 // manifests, and ELF artifacts) to a canonical workspace root.
 type WorkspaceGuard struct {
 	rootGuard
+}
+
+// Roots returns a fresh slice containing this guard's canonical workspace root.
+func (g *WorkspaceGuard) Roots() []string {
+	return []string{g.canonicalRoot}
+}
+
+// Source returns the empty string for standalone WorkspaceGuard instances.
+func (g *WorkspaceGuard) Source() WorkspaceSource {
+	return ""
+}
+
+// IsPinned always returns true for standalone WorkspaceGuard instances.
+func (g *WorkspaceGuard) IsPinned() bool {
+	return true
+}
+
+// OwningGuard validates that absPath resides within this guard's root and returns g.
+func (g *WorkspaceGuard) OwningGuard(absPath string) (*WorkspaceGuard, error) {
+	if _, err := g.Resolve(absPath, ResolveOpts{AllowRoot: true}); err != nil {
+		return nil, err
+	}
+	return g, nil
 }
 
 // ReadOnlyRootGuard confines read-only lookups (extra build roots, Arduino15 packages)
@@ -369,19 +413,27 @@ func (g *rootGuard) Rel(absPath string) (string, error) {
 }
 
 // DefaultBuildPath computes the deterministic workspace-confined managed build directory
-// for sketchAbsPath: <workspace>/.arduino-mcp/build/<sha256-prefix-16>.
+// for sketchAbsPath: <owning-workspace>/.arduino-mcp/build/<sha256-prefix-16>.
 func DefaultBuildPath(guard PathGuard, sketchAbsPath string) (string, error) {
 	if guard == nil {
 		return "", domain.NewError(domain.ErrValidation, "path guard must not be nil", "")
 	}
-	rel, err := guard.Rel(sketchAbsPath)
+	targetGuard := guard
+	if wr, ok := guard.(WorkspaceResolver); ok {
+		owner, err := wr.OwningGuard(sketchAbsPath)
+		if err != nil {
+			return "", err
+		}
+		targetGuard = owner
+	}
+	rel, err := targetGuard.Rel(sketchAbsPath)
 	if err != nil {
 		return "", err
 	}
 	normalized := filepath.ToSlash(filepath.Clean(rel))
 	sum := sha256.Sum256([]byte(normalized))
 	hashPrefix := hex.EncodeToString(sum[:])[:16]
-	return guard.Resolve(filepath.Join(".arduino-mcp", "build", hashPrefix), ResolveOpts{})
+	return targetGuard.Resolve(filepath.Join(".arduino-mcp", "build", hashPrefix), ResolveOpts{})
 }
 
 // ParseExtraBuildRoots parses an OS path-list separated string (such as
