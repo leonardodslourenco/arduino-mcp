@@ -121,6 +121,7 @@ type DecodeResult struct {
 	Addr2LinePath    string                    `json:"addr2line_path,omitempty"`
 	ToolchainSource  string                    `json:"toolchain_source,omitempty"`
 	ToolchainVersion string                    `json:"toolchain_version,omitempty"`
+	Hint             string                    `json:"hint,omitempty"`
 	Warnings         []string                  `json:"warnings,omitempty"`
 }
 

@@ -50,6 +50,9 @@ func TestPluginManifestBundle(t *testing.T) {
 	} else if name != "arduino-mcp" {
 		t.Errorf("plugin.json name = %q, want arduino-mcp", name)
 	}
+	if ver, _ := raw["version"].(string); ver != defaultVersion {
+		t.Errorf("plugin.json version = %q, want defaultVersion %q", ver, defaultVersion)
+	}
 	author, ok := raw["author"].(map[string]any)
 	if !ok {
 		t.Errorf("plugin.json author must be an object")

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -44,6 +45,16 @@ var portAccessDeniedPatterns = []string{
 	"resource busy",
 	"device or resource busy",
 }
+
+const maxMissingHeaderBytes = 128
+
+var (
+	coreIDRegex            = regexp.MustCompile(`^[a-zA-Z0-9._-]+:[a-zA-Z0-9._-]+$`)
+	coreNotFoundWithIDRe   = regexp.MustCompile(`(?i)platform\s+['"]?([a-zA-Z0-9._-]+:[a-zA-Z0-9._-]+)['"]?\s+(?:not\s+found|is\s+not\s+installed|not\s+installed)`)
+	coreNotInstalledBareRe = regexp.MustCompile(`(?i)platform\s+not\s+installed`)
+	gccMissingHeaderRe     = regexp.MustCompile(`(?i)fatal error:\s+([^\s:'"<>]+):\s+No such file or directory`)
+	clangMissingHeaderRe   = regexp.MustCompile(`(?i)error:\s+['"]([^\s:'"<>]+)['"]\s+file not found`)
+)
 
 // Client defines the narrow interface for interacting with arduino-cli v1.
 type Client interface {
@@ -539,15 +550,23 @@ func (a *CLIAdapter) Compile(ctx context.Context, req CompileRequest) (*CompileR
 	unmarshalErr := json.Unmarshal(res.Stdout, &raw)
 	if unmarshalErr != nil {
 		if res.ExitCode != 0 {
-			return nil, domain.NewError(
-				domain.ErrCompileFailed,
-				fmt.Sprintf("sketch compilation failed (exit code %d)", res.ExitCode),
-				"Inspect stderr/stdout details for compiler or core installation errors.",
-			).WithDetails(setBoundedDetails(map[string]any{
+			code, hint, extra := classifyCompileError(req.FQBN, "", "", string(res.Stdout), string(res.Stderr))
+			if hint == "" {
+				hint = "Inspect stderr/stdout details for compiler or core installation errors."
+			}
+			details := map[string]any{
 				"fqbn":       req.FQBN,
 				"build_path": buildAbs,
 				"exit_code":  res.ExitCode,
-			}, map[string]string{
+			}
+			for k, v := range extra {
+				details[k] = v
+			}
+			return nil, domain.NewError(
+				code,
+				fmt.Sprintf("sketch compilation failed (exit code %d)", res.ExitCode),
+				hint,
+			).WithDetails(setBoundedDetails(details, map[string]string{
 				"stdout": string(res.Stdout),
 				"stderr": string(res.Stderr),
 			}))
@@ -561,17 +580,25 @@ func (a *CLIAdapter) Compile(ctx context.Context, req CompileRequest) (*CompileR
 	}
 
 	if res.ExitCode != 0 || !raw.Success || raw.Error != "" {
-		return nil, domain.NewError(
-			domain.ErrCompileFailed,
-			firstNonEmpty(raw.Error, fmt.Sprintf("sketch compilation failed (exit code %d)", res.ExitCode)),
-			"Inspect compiler_err diagnostics and fix the sketch or board configuration errors.",
-		).WithDetails(setBoundedDetails(map[string]any{
+		code, hint, extra := classifyCompileError(req.FQBN, raw.Error, raw.CompilerErr, raw.CompilerOut, string(res.Stderr))
+		if hint == "" {
+			hint = "Inspect compiler_err diagnostics and fix the sketch or board configuration errors."
+		}
+		details := map[string]any{
 			"fqbn":       req.FQBN,
 			"sketch_dir": sketchAbs,
 			"build_path": buildAbs,
 			"exit_code":  res.ExitCode,
 			"error":      raw.Error,
-		}, map[string]string{
+		}
+		for k, v := range extra {
+			details[k] = v
+		}
+		return nil, domain.NewError(
+			code,
+			firstNonEmpty(raw.Error, fmt.Sprintf("sketch compilation failed (exit code %d)", res.ExitCode)),
+			hint,
+		).WithDetails(setBoundedDetails(details, map[string]string{
 			"compiler_out": raw.CompilerOut,
 			"compiler_err": raw.CompilerErr,
 			"stderr":       string(res.Stderr),
@@ -762,6 +789,99 @@ func isPortAccessDenied(parts ...string) bool {
 		}
 	}
 	return false
+}
+
+func classifyCompileError(fqbn, rawErr, compilerErr, compilerOut, stderr string) (domain.ErrorCode, string, map[string]any) {
+	joined := strings.Join([]string{rawErr, compilerErr, compilerOut, stderr}, "\n")
+
+	if m := coreNotFoundWithIDRe.FindStringSubmatch(joined); len(m) == 2 {
+		coreID := deriveCoreID(m[1], fqbn)
+		return buildCoreNotInstalledError(coreID)
+	}
+	if coreNotInstalledBareRe.MatchString(joined) {
+		coreID := deriveCoreID("", fqbn)
+		return buildCoreNotInstalledError(coreID)
+	}
+
+	header := ""
+	if m := gccMissingHeaderRe.FindStringSubmatch(joined); len(m) == 2 {
+		header = m[1]
+	} else if m := clangMissingHeaderRe.FindStringSubmatch(joined); len(m) == 2 {
+		header = m[1]
+	}
+	if header != "" {
+		if len(header) > maxMissingHeaderBytes {
+			end := maxMissingHeaderBytes
+			for end > 0 && !utf8.RuneStart(header[end]) {
+				end--
+			}
+			header = header[:end]
+		}
+		term := sanitizeLibrarySearchTerm(header)
+		if term == "" {
+			term = "<library>"
+		}
+		hint := fmt.Sprintf(
+			"Header %q was not found. Search and install the library with: `arduino-cli lib search %s` then `arduino-cli lib install \"<Library Name>\"`.",
+			header,
+			term,
+		)
+		return domain.ErrLibraryMissing, hint, map[string]any{
+			"missing_header": header,
+		}
+	}
+
+	return domain.ErrCompileFailed, "", nil
+}
+
+func buildCoreNotInstalledError(coreID string) (domain.ErrorCode, string, map[string]any) {
+	if coreID != "" {
+		hint := fmt.Sprintf("Install the missing board core with: `arduino-cli core update-index && arduino-cli core install %s`", coreID)
+		return domain.ErrCoreNotInstalled, hint, map[string]any{
+			"missing_core": coreID,
+		}
+	}
+	return domain.ErrCoreNotInstalled, "Install the missing board core with: `arduino-cli core update-index && arduino-cli core install`", nil
+}
+
+func deriveCoreID(captured, fqbn string) string {
+	c := strings.TrimSpace(captured)
+	if coreIDRegex.MatchString(c) {
+		return c
+	}
+	parts := strings.Split(strings.TrimSpace(fqbn), ":")
+	if len(parts) >= 2 {
+		candidate := parts[0] + ":" + parts[1]
+		if coreIDRegex.MatchString(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func sanitizeLibrarySearchTerm(header string) string {
+	base := header
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, ".hpp") {
+		base = base[:len(base)-4]
+	} else if strings.HasSuffix(lower, ".h") {
+		base = base[:len(base)-2]
+	}
+	var sb strings.Builder
+	sb.Grow(len(base))
+	for i := 0; i < len(base); i++ {
+		ch := base[i]
+		if (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == ' ' || ch == '-' {
+			sb.WriteByte(ch)
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 func commandFailureDetails(res execx.CommandResult) map[string]any {

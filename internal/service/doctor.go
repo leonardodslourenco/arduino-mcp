@@ -586,7 +586,7 @@ func (s *DoctorService) BoardList(ctx context.Context, _ BoardListInput) (*Board
 // CompileInput configures sketch_compile.
 type CompileInput struct {
 	SketchPath     string `json:"sketch_path" jsonschema:"Workspace-confined path to the Arduino sketch directory"`
-	FQBN           string `json:"fqbn" jsonschema:"Target board FQBN (vendor:arch:board[:options])"`
+	FQBN           string `json:"fqbn,omitempty" jsonschema:"Optional target board FQBN; inferred from sketch.yaml, build manifest, or unique connected board when omitted"`
 	BuildPath      string `json:"build_path,omitempty" jsonschema:"Optional workspace-confined build output directory"`
 	ExportBinaries bool   `json:"export_binaries,omitempty" jsonschema:"Export compiled binaries alongside the sketch"`
 	Warnings       string `json:"warnings,omitempty" jsonschema:"Compiler warnings level: none, default, more, or all"`
@@ -655,9 +655,6 @@ func (s *DoctorService) SketchCompile(ctx context.Context, in CompileInput) (*Co
 }
 
 func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) (*CompileOutput, error) {
-	if err := fsguard.ValidateFQBN(in.FQBN); err != nil {
-		return nil, err
-	}
 	timeout, err := validateTimeout(in.TimeoutSeconds, maxCompileTimeoutSeconds, "compile")
 	if err != nil {
 		return nil, err
@@ -688,6 +685,11 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 		return nil, err
 	}
 
+	fqbn, err := s.resolveFQBN(ctx, in.FQBN, sketchAbs, buildAbs, "")
+	if err != nil {
+		return nil, err
+	}
+
 	unlock, err := s.buildLocks.lock(ctx, buildAbs)
 	if err != nil {
 		return nil, err
@@ -696,7 +698,7 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 
 	res, err := s.cli.Compile(ctx, arduino.CompileRequest{
 		SketchDir:      sketchAbs,
-		FQBN:           in.FQBN,
+		FQBN:           fqbn,
 		BuildPath:      buildAbs,
 		ExportBinaries: in.ExportBinaries,
 		Warnings:       in.Warnings,
@@ -709,12 +711,15 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 
 	out := &CompileOutput{
 		Success:      res.Success,
-		FQBN:         res.FQBN,
+		FQBN:         fqbn,
 		SketchPath:   res.SketchDir,
 		BuildPath:    res.BuildPath,
 		CompilerErr:  res.CompilerErr,
 		CompilerPath: res.CompilerPath,
 		DurationMS:   res.Duration.Milliseconds(),
+	}
+	if res.FQBN != "" {
+		out.FQBN = res.FQBN
 	}
 	if !res.Success {
 		out.CompilerOut = res.CompilerOut
@@ -770,8 +775,10 @@ func (s *DoctorService) compileAndMeasure(ctx context.Context, in CompileInput) 
 type UploadInput struct {
 	SketchPath     string `json:"sketch_path,omitempty" jsonschema:"Workspace-confined path to the sketch directory"`
 	InputDir       string `json:"input_dir,omitempty" jsonschema:"Workspace-confined directory containing compiled binaries"`
-	FQBN           string `json:"fqbn" jsonschema:"Target board FQBN (vendor:arch:board[:options])"`
-	Port           string `json:"port" jsonschema:"Target serial port (e.g., COM5 or /dev/ttyUSB0)"`
+	FQBN           string `json:"fqbn,omitempty" jsonschema:"Optional target board FQBN; inferred from sketch.yaml, build manifest, or unique connected board when omitted"`
+	Port           string `json:"port,omitempty" jsonschema:"Optional target serial port; inferred from unique active monitor session or unique detected board when omitted"`
+	CompileFirst   bool   `json:"compile_first,omitempty" jsonschema:"Compile the sketch before uploading (requires sketch_path)"`
+	WaitBootMS     int    `json:"wait_boot_ms,omitempty" jsonschema:"Optional milliseconds (0-5000) to collect post-upload boot logs when serial monitoring resumes"`
 	Verify         bool   `json:"verify,omitempty" jsonschema:"Verify uploaded firmware after flashing"`
 	ResumeMonitor  *bool  `json:"resume_monitor,omitempty" jsonschema:"Resume serial monitor after upload if previously active (default true)"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Optional upload timeout in seconds (max 300)"`
@@ -779,34 +786,45 @@ type UploadInput struct {
 
 // UploadOutput summarizes firmware upload and serial monitor release/resume outcome.
 type UploadOutput struct {
-	Success           bool             `json:"success"`
-	FQBN              string           `json:"fqbn"`
-	Port              string           `json:"port"`
-	UpdatedUploadPort string           `json:"updated_upload_port,omitempty"`
-	Stdout            string           `json:"stdout,omitempty"`
-	Stderr            string           `json:"stderr,omitempty"`
-	DurationMS        int64            `json:"duration_ms"`
-	WasMonitoring     bool             `json:"was_monitoring"`
-	Resumed           bool             `json:"resumed"`
-	ResumedPort       string           `json:"resumed_port,omitempty"`
-	FinalPortState    domain.PortState `json:"final_port_state"`
-	ResumeWarning     string           `json:"resume_warning,omitempty"`
+	Success           bool                 `json:"success"`
+	FQBN              string               `json:"fqbn"`
+	Port              string               `json:"port"`
+	UpdatedUploadPort string               `json:"updated_upload_port,omitempty"`
+	Stdout            string               `json:"stdout,omitempty"`
+	Stderr            string               `json:"stderr,omitempty"`
+	DurationMS        int64                `json:"duration_ms"`
+	WasMonitoring     bool                 `json:"was_monitoring"`
+	Resumed           bool                 `json:"resumed"`
+	ResumedPort       string               `json:"resumed_port,omitempty"`
+	FinalPortState    domain.PortState     `json:"final_port_state"`
+	ResumeWarning     string               `json:"resume_warning,omitempty"`
+	Compile           *CompileOutput       `json:"compile,omitempty"`
+	BootLogs          []serialmon.LogEntry `json:"boot_logs,omitempty"`
 }
 
 // SketchUpload flashes firmware while coordinating exclusive serial port ownership
 // via PortCoordinator.WithUploadLock.
 func (s *DoctorService) SketchUpload(ctx context.Context, in UploadInput) (*UploadOutput, error) {
-	if err := fsguard.ValidateFQBN(in.FQBN); err != nil {
-		return nil, err
-	}
-	if err := fsguard.ValidatePort(in.Port); err != nil {
-		return nil, err
-	}
 	timeout, err := validateTimeout(in.TimeoutSeconds, maxUploadTimeoutSeconds, "upload")
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(in.SketchPath) == "" && strings.TrimSpace(in.InputDir) == "" {
+	if in.WaitBootMS < 0 || in.WaitBootMS > serialmon.MaxWaitMS {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("wait_boot_ms must be between 0 and %d", serialmon.MaxWaitMS),
+			fmt.Sprintf("Provide a wait_boot_ms value between 0 and %d milliseconds.", serialmon.MaxWaitMS),
+		)
+	}
+	if in.CompileFirst {
+		if strings.TrimSpace(in.SketchPath) == "" {
+			return nil, domain.NewError(
+				domain.ErrValidation,
+				"sketch_upload with compile_first=true requires sketch_path",
+				"Provide the workspace-confined sketch_path to compile before uploading.",
+			)
+		}
+	} else if strings.TrimSpace(in.SketchPath) == "" && strings.TrimSpace(in.InputDir) == "" {
 		return nil, domain.NewError(
 			domain.ErrValidation,
 			"sketch_upload requires either sketch_path or input_dir",
@@ -814,7 +832,7 @@ func (s *DoctorService) SketchUpload(ctx context.Context, in UploadInput) (*Uplo
 		)
 	}
 
-	var sketchAbs, inputAbs string
+	var sketchAbs, inputAbs, manifestBuildDir string
 	if strings.TrimSpace(in.SketchPath) != "" {
 		sketchAbs, err = s.workspace.Resolve(in.SketchPath, fsguard.ResolveOpts{
 			MustExist: true,
@@ -825,19 +843,66 @@ func (s *DoctorService) SketchUpload(ctx context.Context, in UploadInput) (*Uplo
 			return nil, err
 		}
 	}
-	if strings.TrimSpace(in.InputDir) != "" {
-		inputAbs, err = s.workspace.Resolve(in.InputDir, fsguard.ResolveOpts{
-			MustExist: true,
-			MustBeDir: true,
+	if in.CompileFirst {
+		if strings.TrimSpace(in.InputDir) != "" {
+			manifestBuildDir, err = s.workspace.Resolve(in.InputDir, fsguard.ResolveOpts{})
+			if err != nil {
+				return nil, err
+			}
+		} else if sketchAbs != "" {
+			if defBuild, defErr := fsguard.DefaultBuildPath(s.workspace, sketchAbs); defErr == nil {
+				manifestBuildDir = defBuild
+			}
+		}
+	} else {
+		if strings.TrimSpace(in.InputDir) != "" {
+			inputAbs, err = s.workspace.Resolve(in.InputDir, fsguard.ResolveOpts{
+				MustExist: true,
+				MustBeDir: true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			manifestBuildDir = inputAbs
+		} else if sketchAbs != "" {
+			if defBuild, defErr := fsguard.DefaultBuildPath(s.workspace, sketchAbs); defErr == nil {
+				manifestBuildDir = defBuild
+				if fi, statErr := os.Stat(defBuild); statErr == nil && fi.IsDir() {
+					inputAbs = defBuild
+				}
+			}
+		}
+	}
+
+	port, err := s.resolvePort(ctx, in.Port)
+	if err != nil {
+		return nil, err
+	}
+	fqbn, err := s.resolveFQBN(ctx, in.FQBN, sketchAbs, manifestBuildDir, port)
+	if err != nil {
+		return nil, err
+	}
+
+	var compileOut *CompileOutput
+	if in.CompileFirst {
+		compileOut, err = s.compileAndMeasure(ctx, CompileInput{
+			SketchPath: sketchAbs,
+			FQBN:       fqbn,
+			BuildPath:  in.InputDir,
 		})
 		if err != nil {
 			return nil, err
 		}
-	} else if sketchAbs != "" {
-		if defBuild, defErr := fsguard.DefaultBuildPath(s.workspace, sketchAbs); defErr == nil {
-			if fi, statErr := os.Stat(defBuild); statErr == nil && fi.IsDir() {
-				inputAbs = defBuild
-			}
+		if !compileOut.Success {
+			return nil, domain.NewError(
+				domain.ErrCompileFailed,
+				"compilation failed before upload; aborting upload",
+				"Inspect compile diagnostics in details and fix errors before retrying.",
+			).WithDetails(map[string]any{"compile": compileOut})
+		}
+		inputAbs = compileOut.BuildPath
+		if compileOut.FQBN != "" {
+			fqbn = compileOut.FQBN
 		}
 	}
 
@@ -846,15 +911,21 @@ func (s *DoctorService) SketchUpload(ctx context.Context, in UploadInput) (*Uplo
 		resume = *in.ResumeMonitor
 	}
 
-	var uploadRes *arduino.UploadResult
+	var (
+		uploadRes       *arduino.UploadResult
+		preUploadCursor uint64
+	)
 	lockRes, err := s.serial.WithUploadLock(ctx, serialmon.UploadLockRequest{
-		Port:          in.Port,
+		Port:          port,
 		ResumeMonitor: resume,
 	}, func(uploadCtx context.Context) (serialmon.UploadOutcome, error) {
+		if in.WaitBootMS > 0 {
+			preUploadCursor = s.serial.Status(port).Buffer.LastSeq
+		}
 		res, upErr := s.cli.Upload(uploadCtx, arduino.UploadRequest{
 			SketchDir: sketchAbs,
-			FQBN:      in.FQBN,
-			Port:      in.Port,
+			FQBN:      fqbn,
+			Port:      port,
 			InputDir:  inputAbs,
 			Verify:    in.Verify,
 			Timeout:   timeout,
@@ -871,33 +942,53 @@ func (s *DoctorService) SketchUpload(ctx context.Context, in UploadInput) (*Uplo
 
 	out := &UploadOutput{
 		Success:           uploadRes != nil && uploadRes.Success,
-		FQBN:              in.FQBN,
-		Port:              in.Port,
+		FQBN:              fqbn,
+		Port:              port,
 		UpdatedUploadPort: lockRes.Outcome.UpdatedUploadPort,
 		WasMonitoring:     lockRes.WasMonitoring,
 		Resumed:           lockRes.Resumed,
 		ResumedPort:       lockRes.ResumedPort,
 		FinalPortState:    lockRes.FinalState,
 		ResumeWarning:     lockRes.ResumeWarning,
+		Compile:           compileOut,
 	}
 	if uploadRes != nil {
 		out.Stdout = uploadRes.Stdout
 		out.Stderr = uploadRes.Stderr
 		out.DurationMS = uploadRes.Duration.Milliseconds()
 	}
+
+	if in.WaitBootMS > 0 && lockRes.Resumed && lockRes.ResumedPort != "" {
+		bootRes, bootErr := s.serial.ReadMonitor(ctx, serialmon.ReadRequest{
+			Port:   lockRes.ResumedPort,
+			Since:  preUploadCursor,
+			Limit:  defaultSerialReadLimit,
+			WaitMS: in.WaitBootMS,
+		})
+		if bootErr != nil {
+			warn := fmt.Sprintf("post-upload boot log read failed: %v", bootErr)
+			if out.ResumeWarning != "" {
+				out.ResumeWarning += "; " + warn
+			} else {
+				out.ResumeWarning = warn
+			}
+		} else {
+			out.BootLogs = bootRes.Entries
+		}
+	}
 	return out, nil
 }
 
 // SerialStartInput configures serial_monitor_start.
 type SerialStartInput struct {
-	Port     string `json:"port" jsonschema:"Serial port name (e.g., COM5 or /dev/ttyUSB0)"`
+	Port     string `json:"port,omitempty" jsonschema:"Optional serial port name; inferred from unique active session or unique detected board when omitted"`
 	BaudRate int    `json:"baud_rate,omitempty" jsonschema:"Baud rate (default 115200)"`
 	DataBits int    `json:"data_bits,omitempty" jsonschema:"Data bits (default 8)"`
 }
 
 // SerialStopInput configures serial_monitor_stop.
 type SerialStopInput struct {
-	Port string `json:"port" jsonschema:"Serial port name to stop monitoring"`
+	Port string `json:"port,omitempty" jsonschema:"Optional serial port name to stop monitoring; inferred when omitted"`
 }
 
 // SerialStatusOutput wraps PortStatus for MCP serialization.
@@ -907,7 +998,8 @@ type SerialStatusOutput struct {
 
 // SerialMonitorStart starts exclusive serial monitoring on a port.
 func (s *DoctorService) SerialMonitorStart(ctx context.Context, in SerialStartInput) (*SerialStatusOutput, error) {
-	if err := fsguard.ValidatePort(in.Port); err != nil {
+	port, err := s.resolvePort(ctx, in.Port)
+	if err != nil {
 		return nil, err
 	}
 	baud := in.BaudRate
@@ -915,7 +1007,7 @@ func (s *DoctorService) SerialMonitorStart(ctx context.Context, in SerialStartIn
 		baud = serialmon.DefaultBaudRate
 	}
 	st, err := s.serial.StartMonitor(ctx, serialmon.StartRequest{
-		Port:     in.Port,
+		Port:     port,
 		BaudRate: baud,
 		DataBits: in.DataBits,
 	})
@@ -927,7 +1019,7 @@ func (s *DoctorService) SerialMonitorStart(ctx context.Context, in SerialStartIn
 
 // SerialReadInput configures serial_monitor_read.
 type SerialReadInput struct {
-	Port         string `json:"port" jsonschema:"Serial port name to read buffered entries from"`
+	Port         string `json:"port,omitempty" jsonschema:"Optional serial port name to read buffered entries from; inferred when omitted"`
 	Since        uint64 `json:"since,omitempty" jsonschema:"Return entries with sequence number greater than this cursor"`
 	Limit        int    `json:"limit,omitempty" jsonschema:"Maximum number of entries to return (default 200, max 4096)"`
 	WaitMS       int    `json:"wait_ms,omitempty" jsonschema:"Optional long-poll timeout in milliseconds (0-5000)"`
@@ -942,7 +1034,8 @@ type SerialReadOutput struct {
 
 // SerialMonitorRead reads buffered serial output entries with cursor metadata.
 func (s *DoctorService) SerialMonitorRead(ctx context.Context, in SerialReadInput) (*SerialReadOutput, error) {
-	if err := fsguard.ValidatePort(in.Port); err != nil {
+	port, err := s.resolvePort(ctx, in.Port)
+	if err != nil {
 		return nil, err
 	}
 	if in.Limit < 0 {
@@ -959,7 +1052,7 @@ func (s *DoctorService) SerialMonitorRead(ctx context.Context, in SerialReadInpu
 		limit = maxSerialReadLimit
 	}
 	res, err := s.serial.ReadMonitor(ctx, serialmon.ReadRequest{
-		Port:         in.Port,
+		Port:         port,
 		Since:        in.Since,
 		Limit:        limit,
 		WaitMS:       in.WaitMS,
@@ -968,12 +1061,12 @@ func (s *DoctorService) SerialMonitorRead(ctx context.Context, in SerialReadInpu
 	if err != nil {
 		return nil, err
 	}
-	return &SerialReadOutput{Port: in.Port, ReadResult: res}, nil
+	return &SerialReadOutput{Port: port, ReadResult: res}, nil
 }
 
 // SerialWriteInput configures serial_monitor_write.
 type SerialWriteInput struct {
-	Port       string `json:"port" jsonschema:"Serial port name to write to"`
+	Port       string `json:"port,omitempty" jsonschema:"Optional serial port name to write to; inferred when omitted"`
 	Data       string `json:"data" jsonschema:"Text payload to send to the active serial monitor"`
 	LineEnding string `json:"line_ending,omitempty" jsonschema:"Line ending to append: lf (default), crlf, cr, or none"`
 }
@@ -985,11 +1078,12 @@ type SerialWriteOutput struct {
 
 // SerialMonitorWrite writes data to an actively monitored serial port.
 func (s *DoctorService) SerialMonitorWrite(ctx context.Context, in SerialWriteInput) (*SerialWriteOutput, error) {
-	if err := fsguard.ValidatePort(in.Port); err != nil {
+	port, err := s.resolvePort(ctx, in.Port)
+	if err != nil {
 		return nil, err
 	}
 	res, err := s.serial.WriteMonitor(ctx, serialmon.WriteRequest{
-		Port:       in.Port,
+		Port:       port,
 		Data:       in.Data,
 		LineEnding: in.LineEnding,
 	})
@@ -1001,7 +1095,7 @@ func (s *DoctorService) SerialMonitorWrite(ctx context.Context, in SerialWriteIn
 
 // SerialResetInput configures serial_monitor_reset.
 type SerialResetInput struct {
-	Port    string `json:"port" jsonschema:"Serial port name to reset"`
+	Port    string `json:"port,omitempty" jsonschema:"Optional serial port name to reset; inferred when omitted"`
 	Mode    string `json:"mode,omitempty" jsonschema:"Reset mode: esp32 (default), dtr, or rts"`
 	PulseMS int    `json:"pulse_ms,omitempty" jsonschema:"Pulse duration in milliseconds (10-1000, default 100)"`
 }
@@ -1013,11 +1107,12 @@ type SerialResetOutput struct {
 
 // SerialMonitorReset pulses DTR/RTS modem control lines on an actively monitored serial port.
 func (s *DoctorService) SerialMonitorReset(ctx context.Context, in SerialResetInput) (*SerialResetOutput, error) {
-	if err := fsguard.ValidatePort(in.Port); err != nil {
+	port, err := s.resolvePort(ctx, in.Port)
+	if err != nil {
 		return nil, err
 	}
 	res, err := s.serial.ResetMonitor(ctx, serialmon.ResetRequest{
-		Port:    in.Port,
+		Port:    port,
 		Mode:    in.Mode,
 		PulseMS: in.PulseMS,
 	})
@@ -1029,10 +1124,11 @@ func (s *DoctorService) SerialMonitorReset(ctx context.Context, in SerialResetIn
 
 // SerialMonitorStop idempotently stops monitoring on a port.
 func (s *DoctorService) SerialMonitorStop(ctx context.Context, in SerialStopInput) (*SerialStatusOutput, error) {
-	if err := fsguard.ValidatePort(in.Port); err != nil {
+	port, err := s.resolvePort(ctx, in.Port)
+	if err != nil {
 		return nil, err
 	}
-	st, err := s.serial.StopMonitor(ctx, in.Port)
+	st, err := s.serial.StopMonitor(ctx, port)
 	if err != nil {
 		return nil, err
 	}
@@ -1041,21 +1137,22 @@ func (s *DoctorService) SerialMonitorStop(ctx context.Context, in SerialStopInpu
 
 // SerialDiagnoseInput configures serial_diagnose.
 type SerialDiagnoseInput struct {
-	Port string `json:"port" jsonschema:"Serial port name to diagnose"`
+	Port string `json:"port,omitempty" jsonschema:"Optional serial port name to diagnose; inferred when omitted"`
 }
 
 // SerialDiagnose runs boot-loop, wrong-baud, silence, and crash-marker heuristics.
-func (s *DoctorService) SerialDiagnose(_ context.Context, in SerialDiagnoseInput) (*serialmon.DiagnoseReport, error) {
-	if err := fsguard.ValidatePort(in.Port); err != nil {
+func (s *DoctorService) SerialDiagnose(ctx context.Context, in SerialDiagnoseInput) (*serialmon.DiagnoseReport, error) {
+	port, err := s.resolvePort(ctx, in.Port)
+	if err != nil {
 		return nil, err
 	}
-	rep := s.serial.Diagnose(in.Port)
+	rep := s.serial.Diagnose(port)
 	return &rep, nil
 }
 
 // CrashDecodeInput configures crash_decode.
 type CrashDecodeInput struct {
-	SketchPath     string `json:"sketch_path" jsonschema:"Workspace-confined path to the sketch directory"`
+	SketchPath     string `json:"sketch_path,omitempty" jsonschema:"Optional workspace-confined sketch directory; omit for parse-only crash decoding without ELF symbolication"`
 	CrashLog       string `json:"crash_log,omitempty" jsonschema:"Raw ESP32/ESP8266 crash log; if omitted, reads from port's serial buffer"`
 	Port           string `json:"port,omitempty" jsonschema:"Serial port whose buffered logs to decode when crash_log is omitted"`
 	BuildPath      string `json:"build_path,omitempty" jsonschema:"Optional build directory (workspace or extra read-only build root)"`
@@ -1072,22 +1169,28 @@ type CrashDecodeOutput struct {
 	*crash.DecodeResult
 }
 
-// CrashDecode parses and symbolicates an ESP32/ESP8266 crash dump from raw text or a monitored port buffer.
+// CrashDecode parses and optionally symbolicates an ESP32/ESP8266 crash dump from raw text or a monitored port buffer.
 func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*CrashDecodeOutput, error) {
-	if strings.TrimSpace(in.SketchPath) == "" {
-		return nil, domain.NewError(
-			domain.ErrValidation,
-			"sketch_path is required for crash_decode",
-			"Provide the workspace-confined sketch directory path.",
-		)
-	}
-	sketchAbs, err := s.workspace.Resolve(in.SketchPath, fsguard.ResolveOpts{
-		MustExist: true,
-		MustBeDir: true,
-		AllowRoot: true,
-	})
-	if err != nil {
-		return nil, err
+	parseOnly := strings.TrimSpace(in.SketchPath) == ""
+	var sketchAbs string
+	var err error
+	if parseOnly {
+		if strings.TrimSpace(in.BuildPath) != "" || strings.TrimSpace(in.ELFPath) != "" {
+			return nil, domain.NewError(
+				domain.ErrValidation,
+				"sketch_path is required when build_path or elf_path is provided for ELF symbolication",
+				"Pass sketch_path alongside build_path/elf_path, or omit all three for parse-only crash decoding.",
+			)
+		}
+	} else {
+		sketchAbs, err = s.workspace.Resolve(in.SketchPath, fsguard.ResolveOpts{
+			MustExist: true,
+			MustBeDir: true,
+			AllowRoot: true,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	if in.FQBN != "" {
 		if err := fsguard.ValidateFQBN(in.FQBN); err != nil {
@@ -1140,6 +1243,25 @@ func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*
 		source = "serial_buffer"
 	}
 
+	if parseOnly {
+		parsed, parseErr := crash.Parse(crashLog, crash.ParseOptions{
+			FQBN:     in.FQBN,
+			ChipHint: in.ChipHint,
+		})
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		return &CrashDecodeOutput{
+			Source: source,
+			DecodeResult: &crash.DecodeResult{
+				Crash:        *parsed,
+				Symbolicated: false,
+				Hint:         "Parse-only mode (sketch_path omitted): compile the sketch via sketch_compile and pass sketch_path to symbolicate backtrace addresses with addr2line.",
+				Warnings:     append([]string(nil), parsed.Warnings...),
+			},
+		}, nil
+	}
+
 	res, err := s.crash.Decode(ctx, crash.DecodeRequest{
 		CrashLog:      crashLog,
 		SketchDir:     sketchAbs,
@@ -1163,7 +1285,7 @@ func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*
 type MemoryReportInput struct {
 	SketchPath     string `json:"sketch_path,omitempty" jsonschema:"Workspace-confined sketch directory (required when compile=true or build_path is omitted)"`
 	BuildPath      string `json:"build_path,omitempty" jsonschema:"Optional build directory containing .arduino-mcp-memory.json"`
-	FQBN           string `json:"fqbn,omitempty" jsonschema:"Target board FQBN (required when compile=true)"`
+	FQBN           string `json:"fqbn,omitempty" jsonschema:"Optional target board FQBN when compile=true; inferred when omitted"`
 	Compile        bool   `json:"compile,omitempty" jsonschema:"Recompile the sketch before reporting memory usage"`
 	Clean          bool   `json:"clean,omitempty" jsonschema:"Force clean rebuild when compile=true"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Optional compile timeout in seconds when compile=true (max 600)"`
@@ -1179,11 +1301,11 @@ type MemoryReportOutput struct {
 // MemoryReport returns cached Flash/RAM metrics or compiles and measures on demand.
 func (s *DoctorService) MemoryReport(ctx context.Context, in MemoryReportInput) (*MemoryReportOutput, error) {
 	if in.Compile {
-		if strings.TrimSpace(in.SketchPath) == "" || strings.TrimSpace(in.FQBN) == "" {
+		if strings.TrimSpace(in.SketchPath) == "" {
 			return nil, domain.NewError(
 				domain.ErrValidation,
-				"memory_report with compile=true requires both sketch_path and fqbn",
-				"Provide sketch_path and fqbn, or omit compile to read cached results.",
+				"memory_report with compile=true requires sketch_path",
+				"Provide sketch_path, or omit compile to read cached results.",
 			)
 		}
 		compiled, err := s.compileAndMeasure(ctx, CompileInput{

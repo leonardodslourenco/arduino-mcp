@@ -77,6 +77,16 @@ func (d *Addr2LineDecoder) Decode(ctx context.Context, req DecodeRequest) (*Deco
 
 	warnings := append([]string(nil), parsed.Warnings...)
 
+	// Parse-only short-circuit: when no sketch/build/ELF path is supplied, return parsed crash without ELF lookup.
+	if strings.TrimSpace(req.SketchDir) == "" && strings.TrimSpace(req.ELFPath) == "" && strings.TrimSpace(req.BuildPath) == "" {
+		return &DecodeResult{
+			Crash:        *parsed,
+			Symbolicated: false,
+			Hint:         "Parse-only mode (sketch_path omitted): compile the sketch via sketch_compile and pass sketch_path to symbolicate backtrace addresses with addr2line.",
+			Warnings:     warnings,
+		}, nil
+	}
+
 	// Zero-address short-circuit: never invoke addr2line with 0 addresses (it would block on stdin).
 	if len(parsed.Addresses) == 0 {
 		return &DecodeResult{
