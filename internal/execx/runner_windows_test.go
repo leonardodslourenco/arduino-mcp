@@ -73,4 +73,7 @@ func TestValidateBinaryTarget_RejectsScriptsAndPATHShadowing(t *testing.T) {
 	if _, err := runner.Run(context.Background(), CommandSpec{Binary: `.\shim`}); !domain.IsCode(err, domain.ErrValidation) {
 		t.Errorf("relative extensionless path Run(`.\\shim`) err = %v, want VALIDATION_ERROR", err)
 	}
+	if err := ValidateBinarySafety(batPath); !domain.IsCode(err, domain.ErrValidation) {
+		t.Errorf("ValidateBinarySafety(%q) err = %v, want VALIDATION_ERROR", batPath, err)
+	}
 }

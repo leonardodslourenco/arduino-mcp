@@ -31,32 +31,34 @@ const (
 
 // Deps supplies all injected subsystems to DoctorService.
 type Deps struct {
-	CLI        arduino.Client
-	Artifacts  artifacts.ElfArtifactResolver
-	Crash      crash.Decoder
-	Serial     *serialmon.PortCoordinator
-	Memory     *memreport.Reporter
-	Workspace  *fsguard.WorkspaceGuard
-	ExtraRoots []*fsguard.ReadOnlyRootGuard
-	Clock      domain.Clock
-	Logger     *slog.Logger
-	CLIBinary  string
-	MemConfig  memreport.Config
+	CLI                arduino.Client
+	Artifacts          artifacts.ElfArtifactResolver
+	Crash              crash.Decoder
+	Serial             *serialmon.PortCoordinator
+	Memory             *memreport.Reporter
+	Workspace          *fsguard.WorkspaceGuard
+	ExtraRoots         []*fsguard.ReadOnlyRootGuard
+	Clock              domain.Clock
+	Logger             *slog.Logger
+	CLIBinary          string
+	CLIDiscoverySource string
+	MemConfig          memreport.Config
 }
 
 // DoctorService orchestrates M1-M3 and memreport operations behind a typed application facade.
 type DoctorService struct {
-	cli        arduino.Client
-	artifacts  artifacts.ElfArtifactResolver
-	crash      crash.Decoder
-	serial     *serialmon.PortCoordinator
-	memory     *memreport.Reporter
-	workspace  *fsguard.WorkspaceGuard
-	extraRoots []*fsguard.ReadOnlyRootGuard
-	clock      domain.Clock
-	logger     *slog.Logger
-	cliBinary  string
-	memConfig  memreport.Config
+	cli                arduino.Client
+	artifacts          artifacts.ElfArtifactResolver
+	crash              crash.Decoder
+	serial             *serialmon.PortCoordinator
+	memory             *memreport.Reporter
+	workspace          *fsguard.WorkspaceGuard
+	extraRoots         []*fsguard.ReadOnlyRootGuard
+	clock              domain.Clock
+	logger             *slog.Logger
+	cliBinary          string
+	cliDiscoverySource string
+	memConfig          memreport.Config
 }
 
 // NewDoctorService validates dependencies and constructs a DoctorService.
@@ -102,17 +104,18 @@ func NewDoctorService(deps Deps) (*DoctorService, error) {
 		}
 	}
 	return &DoctorService{
-		cli:        deps.CLI,
-		artifacts:  deps.Artifacts,
-		crash:      deps.Crash,
-		serial:     deps.Serial,
-		memory:     deps.Memory,
-		workspace:  deps.Workspace,
-		extraRoots: roots,
-		clock:      clk,
-		logger:     logger,
-		cliBinary:  cliBin,
-		memConfig:  memCfg,
+		cli:                deps.CLI,
+		artifacts:          deps.Artifacts,
+		crash:              deps.Crash,
+		serial:             deps.Serial,
+		memory:             deps.Memory,
+		workspace:          deps.Workspace,
+		extraRoots:         roots,
+		clock:              clk,
+		logger:             logger,
+		cliBinary:          cliBin,
+		cliDiscoverySource: strings.TrimSpace(deps.CLIDiscoverySource),
+		memConfig:          memCfg,
 	}, nil
 }
 
@@ -131,26 +134,30 @@ type EnvironmentCheckInput struct{}
 type ToolchainProbe struct {
 	Arch          domain.Arch `json:"arch"`
 	Found         bool        `json:"found"`
+	Status        string      `json:"status"`
 	Addr2LinePath string      `json:"addr2line_path,omitempty"`
 	Source        string      `json:"source,omitempty"`
 	Version       string      `json:"version,omitempty"`
+	Hint          string      `json:"hint,omitempty"`
 	Error         string      `json:"error,omitempty"`
 }
 
 // EnvironmentCheckOutput summarizes local Arduino environment readiness.
 type EnvironmentCheckOutput struct {
-	OK              bool             `json:"ok"`
-	CLIBinary       string           `json:"cli_binary"`
-	CLIVersion      string           `json:"cli_version,omitempty"`
-	DataDir         string           `json:"data_dir,omitempty"`
-	WorkspaceRoot   string           `json:"workspace_root"`
-	ExtraBuildRoots []string         `json:"extra_build_roots,omitempty"`
-	ActiveSessions  int              `json:"active_sessions"`
-	ToolchainProbes []ToolchainProbe `json:"toolchain_probes"`
-	Issues          []string         `json:"issues,omitempty"`
+	OK                 bool                    `json:"ok"`
+	CLIBinary          string                  `json:"cli_binary"`
+	CLIDiscoverySource string                  `json:"cli_discovery_source,omitempty"`
+	CLIVersion         string                  `json:"cli_version,omitempty"`
+	DataDir            string                  `json:"data_dir,omitempty"`
+	WorkspaceRoot      string                  `json:"workspace_root"`
+	ExtraBuildRoots    []string                `json:"extra_build_roots,omitempty"`
+	ActiveSessions     int                     `json:"active_sessions"`
+	InstalledCores     []arduino.InstalledCore `json:"installed_cores,omitempty"`
+	ToolchainProbes    []ToolchainProbe        `json:"toolchain_probes"`
+	Issues             []string                `json:"issues,omitempty"`
 }
 
-// DoctorEnvironmentCheck inspects arduino-cli, data directory, workspace confinement,
+// DoctorEnvironmentCheck inspects arduino-cli, data directory, installed cores, workspace confinement,
 // active serial sessions, and non-shell Arduino15/packages addr2line probes.
 func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ EnvironmentCheckInput) (*EnvironmentCheckOutput, error) {
 	extraPaths := make([]string, 0, len(s.extraRoots))
@@ -166,20 +173,23 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ Environmen
 	}
 
 	out := &EnvironmentCheckOutput{
-		CLIBinary:       s.cliBinary,
-		WorkspaceRoot:   s.workspace.Root(),
-		ExtraBuildRoots: extraPaths,
-		ActiveSessions:  activeCount,
+		CLIBinary:          s.cliBinary,
+		CLIDiscoverySource: s.cliDiscoverySource,
+		WorkspaceRoot:      s.workspace.Root(),
+		ExtraBuildRoots:    extraPaths,
+		ActiveSessions:     activeCount,
 	}
 
 	var (
-		ver    *arduino.VersionInfo
-		verErr error
-		cfg    *arduino.ConfigDumpResult
-		cfgErr error
-		wg     sync.WaitGroup
+		ver      *arduino.VersionInfo
+		verErr   error
+		cfg      *arduino.ConfigDumpResult
+		cfgErr   error
+		cores    []arduino.InstalledCore
+		coresErr error
+		wg       sync.WaitGroup
 	)
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		ver, verErr = s.cli.Version(ctx)
@@ -187,6 +197,10 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ Environmen
 	go func() {
 		defer wg.Done()
 		cfg, cfgErr = s.cli.ConfigDump(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		cores, coresErr = s.cli.CoreList(ctx)
 	}()
 	wg.Wait()
 
@@ -202,6 +216,12 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ Environmen
 		out.DataDir = cfg.DataDir
 	}
 
+	if coresErr != nil {
+		out.Issues = append(out.Issues, fmt.Sprintf("arduino-cli core list failed: %v", coresErr))
+	} else if len(cores) > 0 {
+		out.InstalledCores = cores
+	}
+
 	dataDirForProbe := out.DataDir
 	tcResolver := crash.NewPackageToolchainResolver(crash.DataDirProviderFunc(func(context.Context) (string, error) {
 		return dataDirForProbe, nil
@@ -213,21 +233,45 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, _ Environmen
 	}
 	out.ToolchainProbes = make([]ToolchainProbe, 0, len(probedArches))
 	for _, arch := range probedArches {
-		probe := ToolchainProbe{Arch: arch}
 		tc, err := tcResolver.Resolve(ctx, crash.ToolchainRequest{Arch: arch})
-		if err != nil {
-			probe.Error = err.Error()
-		} else if tc != nil {
-			probe.Found = true
-			probe.Addr2LinePath = tc.Addr2LinePath
-			probe.Source = tc.Source
-			probe.Version = tc.Version
-		}
-		out.ToolchainProbes = append(out.ToolchainProbes, probe)
+		out.ToolchainProbes = append(out.ToolchainProbes, classifyToolchainProbe(arch, tc, err))
 	}
 
 	out.OK = len(out.Issues) == 0
 	return out, nil
+}
+
+func classifyToolchainProbe(arch domain.Arch, tc *crash.ToolchainResolution, err error) ToolchainProbe {
+	probe := ToolchainProbe{Arch: arch}
+	if err != nil {
+		docErr, hasDocErr := domain.AsDoctorError(err)
+		if domain.IsCode(err, domain.ErrToolchainNotFound) {
+			probe.Status = "not_installed"
+			if hasDocErr && strings.TrimSpace(docErr.Hint) != "" {
+				probe.Hint = docErr.Hint
+			} else {
+				probe.Hint = fmt.Sprintf("Optional: install the board core providing %s addr2line if you debug crashes on this architecture.", arch)
+			}
+			return probe
+		}
+		probe.Status = "error"
+		probe.Error = err.Error()
+		if hasDocErr && strings.TrimSpace(docErr.Hint) != "" {
+			probe.Hint = docErr.Hint
+		}
+		return probe
+	}
+	if tc != nil {
+		probe.Found = true
+		probe.Status = "found"
+		probe.Addr2LinePath = tc.Addr2LinePath
+		probe.Source = tc.Source
+		probe.Version = tc.Version
+		return probe
+	}
+	probe.Status = "not_installed"
+	probe.Hint = fmt.Sprintf("Optional: install the board core providing %s addr2line if you debug crashes on this architecture.", arch)
+	return probe
 }
 
 // BoardListInput configures board_list.

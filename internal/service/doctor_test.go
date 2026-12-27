@@ -23,6 +23,7 @@ import (
 type fakeCLI struct {
 	versionFn    func(ctx context.Context) (*arduino.VersionInfo, error)
 	configDumpFn func(ctx context.Context) (*arduino.ConfigDumpResult, error)
+	coreListFn   func(ctx context.Context) ([]arduino.InstalledCore, error)
 	boardListFn  func(ctx context.Context) ([]arduino.DetectedPort, error)
 	compileFn    func(ctx context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error)
 	uploadFn     func(ctx context.Context, req arduino.UploadRequest) (*arduino.UploadResult, error)
@@ -39,6 +40,12 @@ func (f *fakeCLI) ConfigDump(ctx context.Context) (*arduino.ConfigDumpResult, er
 		return f.configDumpFn(ctx)
 	}
 	return &arduino.ConfigDumpResult{DataDir: ""}, nil
+}
+func (f *fakeCLI) CoreList(ctx context.Context) ([]arduino.InstalledCore, error) {
+	if f.coreListFn != nil {
+		return f.coreListFn(ctx)
+	}
+	return []arduino.InstalledCore{}, nil
 }
 func (f *fakeCLI) BoardList(ctx context.Context) ([]arduino.DetectedPort, error) {
 	if f.boardListFn != nil {
@@ -211,15 +218,16 @@ func newTestHarness(t *testing.T) *testHarness {
 	}
 	art := artifacts.NewResolver(wsGuard, []*fsguard.ReadOnlyRootGuard{extraGuard}, clk)
 	svc, err := NewDoctorService(Deps{
-		CLI:        cli,
-		Artifacts:  art,
-		Crash:      dec,
-		Serial:     serial,
-		Memory:     mem,
-		Workspace:  wsGuard,
-		ExtraRoots: []*fsguard.ReadOnlyRootGuard{extraGuard},
-		Clock:      clk,
-		CLIBinary:  "arduino-cli",
+		CLI:                cli,
+		Artifacts:          art,
+		Crash:              dec,
+		Serial:             serial,
+		Memory:             mem,
+		Workspace:          wsGuard,
+		ExtraRoots:         []*fsguard.ReadOnlyRootGuard{extraGuard},
+		Clock:              clk,
+		CLIBinary:          "arduino-cli",
+		CLIDiscoverySource: "path",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -257,6 +265,11 @@ func TestDoctorEnvironmentCheck(t *testing.T) {
 	h.cli.configDumpFn = func(context.Context) (*arduino.ConfigDumpResult, error) {
 		return &arduino.ConfigDumpResult{DataDir: dataDir}, nil
 	}
+	h.cli.coreListFn = func(context.Context) ([]arduino.InstalledCore, error) {
+		return []arduino.InstalledCore{
+			{ID: "arduino:avr", Name: "Arduino AVR Boards", InstalledVersion: "1.8.6"},
+		}, nil
+	}
 
 	out, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
 	if err != nil {
@@ -268,8 +281,14 @@ func TestDoctorEnvironmentCheck(t *testing.T) {
 	if out.CLIVersion != "1.1.1" {
 		t.Errorf("CLIVersion = %q, want 1.1.1", out.CLIVersion)
 	}
+	if out.CLIDiscoverySource != "path" {
+		t.Errorf("CLIDiscoverySource = %q, want path", out.CLIDiscoverySource)
+	}
 	if out.DataDir != dataDir {
 		t.Errorf("DataDir = %q, want %q", out.DataDir, dataDir)
+	}
+	if len(out.InstalledCores) != 1 || out.InstalledCores[0].ID != "arduino:avr" {
+		t.Errorf("InstalledCores = %+v, want [arduino:avr]", out.InstalledCores)
 	}
 	if len(out.ExtraBuildRoots) != 1 {
 		t.Errorf("len(ExtraBuildRoots) = %d, want 1", len(out.ExtraBuildRoots))
@@ -277,6 +296,30 @@ func TestDoctorEnvironmentCheck(t *testing.T) {
 	if len(out.ToolchainProbes) == 0 {
 		t.Errorf("expected non-empty ToolchainProbes")
 	}
+	for _, probe := range out.ToolchainProbes {
+		if probe.Status != "not_installed" {
+			t.Errorf("probe %s Status = %q, want not_installed", probe.Arch, probe.Status)
+		}
+		if probe.Error != "" {
+			t.Errorf("probe %s Error = %q, want empty for not_installed", probe.Arch, probe.Error)
+		}
+		if probe.Hint == "" {
+			t.Errorf("probe %s Hint = empty, want actionable hint", probe.Arch)
+		}
+	}
+
+	// CoreList error marks OK=false with issue recorded.
+	h.cli.coreListFn = func(context.Context) ([]arduino.InstalledCore, error) {
+		return nil, domain.NewError(domain.ErrInternal, "core list exploded", "")
+	}
+	outCoreErr, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if err != nil {
+		t.Fatalf("DoctorEnvironmentCheck(core list error) unexpected error = %v", err)
+	}
+	if outCoreErr.OK || len(outCoreErr.Issues) == 0 || !strings.Contains(outCoreErr.Issues[0], "core list") {
+		t.Fatalf("expected OK=false and core list issue, got %+v", outCoreErr)
+	}
+	h.cli.coreListFn = nil
 
 	// Version error marks OK=false with issue recorded.
 	h.cli.versionFn = func(context.Context) (*arduino.VersionInfo, error) {
@@ -289,6 +332,32 @@ func TestDoctorEnvironmentCheck(t *testing.T) {
 	if out2.OK || len(out2.Issues) == 0 {
 		t.Fatalf("expected OK=false and issues when CLI missing, got %+v", out2)
 	}
+
+	t.Run("toolchain probe classification", func(t *testing.T) {
+		foundProbe := classifyToolchainProbe(domain.ArchESP32Xtensa, &crash.ToolchainResolution{
+			Addr2LinePath: "/tools/xtensa-esp32-elf-addr2line",
+			Source:        "packages",
+			Version:       "12.2.0",
+		}, nil)
+		if !foundProbe.Found || foundProbe.Status != "found" || foundProbe.Addr2LinePath == "" {
+			t.Errorf("unexpected foundProbe: %+v", foundProbe)
+		}
+
+		missingProbe := classifyToolchainProbe(domain.ArchESP32RISCV, nil, domain.NewError(domain.ErrToolchainNotFound, "not found", "Install esp32 core."))
+		if missingProbe.Found || missingProbe.Status != "not_installed" || missingProbe.Error != "" || missingProbe.Hint != "Install esp32 core." {
+			t.Errorf("unexpected missingProbe: %+v", missingProbe)
+		}
+
+		missingFallbackProbe := classifyToolchainProbe(domain.ArchESP32RISCV, nil, domain.NewError(domain.ErrToolchainNotFound, "not found", ""))
+		if missingFallbackProbe.Status != "not_installed" || missingFallbackProbe.Hint == "" {
+			t.Errorf("unexpected missingFallbackProbe: %+v", missingFallbackProbe)
+		}
+
+		errProbe := classifyToolchainProbe(domain.ArchESP8266Xtensa, nil, domain.NewError(domain.ErrInternal, "permission denied", "Check permissions."))
+		if errProbe.Found || errProbe.Status != "error" || !strings.Contains(errProbe.Error, "permission denied") || errProbe.Hint != "Check permissions." {
+			t.Errorf("unexpected errProbe: %+v", errProbe)
+		}
+	})
 }
 
 func TestBoardList_EnrichesActiveSessions(t *testing.T) {

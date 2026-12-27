@@ -78,39 +78,38 @@ func resolveVersion(configured string, readBuildInfo func() (*debug.BuildInfo, b
 }
 
 type config struct {
-	Workspace       string
-	ExtraBuildRoots []*fsguard.ReadOnlyRootGuard
-	CLIBinary       string
-	SlogLevel       slog.Level
-	MemConfig       memreport.Config
+	Workspace          string
+	ExtraBuildRoots    []*fsguard.ReadOnlyRootGuard
+	CLIBinary          string
+	CLIDiscoverySource arduino.CLIDiscoverySource
+	SlogLevel          slog.Level
+	MemConfig          memreport.Config
 }
 
 func main() {
-	// ADR-001: Capture the real MCP stdout handle immediately and isolate os.Stdout + stdlib log to stderr.
-	mcpOut := os.Stdout
-	os.Stdout = os.Stderr
-	log.SetOutput(os.Stderr)
-
-	if err := run(mcpOut); err != nil {
-		fmt.Fprintf(os.Stderr, "arduino-mcp fatal error: %v\n", err)
-		os.Exit(1)
+	version := resolveVersion(appVersion, debug.ReadBuildInfo)
+	exitCode := dispatch(os.Args[1:], os.Stdout, os.Stderr, cliDeps{
+		version: version,
+		serveFn: func() error {
+			// ADR-001: Capture the real MCP stdout handle immediately and isolate os.Stdout + stdlib log to stderr.
+			mcpOut := os.Stdout
+			os.Stdout = os.Stderr
+			log.SetOutput(os.Stderr)
+			if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+				fmt.Fprintln(os.Stderr, "arduino-mcp: running in MCP stdio mode; waiting for JSON-RPC on stdin (use --help or 'doctor' for CLI commands).")
+			}
+			return run(mcpOut, version)
+		},
+	})
+	if exitCode != 0 {
+		os.Exit(exitCode)
 	}
 }
 
-func run(mcpOut *os.File) error {
-	cfg, err := loadConfig(os.Getenv, os.Getwd)
-	if err != nil {
-		return err
-	}
-
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
-		Level: cfg.SlogLevel,
-	}))
-	slog.SetDefault(logger)
-
+func initDoctorService(cfg config, logger *slog.Logger) (*service.DoctorService, func(), error) {
 	wsGuard, err := fsguard.NewWorkspaceGuard(cfg.Workspace)
 	if err != nil {
-		return fmt.Errorf("init workspace guard: %w", err)
+		return nil, nil, fmt.Errorf("init workspace guard: %w", err)
 	}
 
 	clock := domain.RealClock{}
@@ -139,34 +138,53 @@ func run(mcpOut *os.File) error {
 	)
 	memReporter, err := memreport.NewReporter(wsGuard, cfg.ExtraBuildRoots, clock, cfg.MemConfig)
 	if err != nil {
-		return fmt.Errorf("init memory reporter: %w", err)
+		return nil, nil, fmt.Errorf("init memory reporter: %w", err)
 	}
 
 	svc, err := service.NewDoctorService(service.Deps{
-		CLI:        cli,
-		Artifacts:  artResolver,
-		Crash:      crashDecoder,
-		Serial:     serialCoord,
-		Memory:     memReporter,
-		Workspace:  wsGuard,
-		ExtraRoots: cfg.ExtraBuildRoots,
-		Clock:      clock,
-		Logger:     logger,
-		CLIBinary:  cfg.CLIBinary,
-		MemConfig:  cfg.MemConfig,
+		CLI:                cli,
+		Artifacts:          artResolver,
+		Crash:              crashDecoder,
+		Serial:             serialCoord,
+		Memory:             memReporter,
+		Workspace:          wsGuard,
+		ExtraRoots:         cfg.ExtraBuildRoots,
+		Clock:              clock,
+		Logger:             logger,
+		CLIBinary:          cfg.CLIBinary,
+		CLIDiscoverySource: string(cfg.CLIDiscoverySource),
+		MemConfig:          cfg.MemConfig,
 	})
 	if err != nil {
-		return fmt.Errorf("init doctor service: %w", err)
+		return nil, nil, fmt.Errorf("init doctor service: %w", err)
 	}
-	defer func() {
+
+	cleanup := func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
 		if closeErr := svc.CloseAll(cleanupCtx); closeErr != nil {
 			logger.Error("service shutdown cleanup returned error", "error", closeErr)
 		}
-	}()
+	}
+	return svc, cleanup, nil
+}
 
-	version := resolveVersion(appVersion, debug.ReadBuildInfo)
+func run(mcpOut *os.File, version string) error {
+	cfg, err := loadConfig(os.Getenv, os.Getwd)
+	if err != nil {
+		return err
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
+		Level: cfg.SlogLevel,
+	}))
+	slog.SetDefault(logger)
+
+	svc, cleanup, err := initDoctorService(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
 
 	srv, err := mcpserver.New(svc, mcpserver.Options{
 		Version:    version,
@@ -182,8 +200,9 @@ func run(mcpOut *os.File) error {
 
 	logger.Info("starting arduino-mcp stdio server",
 		"version", version,
-		"workspace", wsGuard.Root(),
+		"workspace", cfg.Workspace,
 		"cli_binary", cfg.CLIBinary,
+		"cli_discovery_source", string(cfg.CLIDiscoverySource),
 		"extra_build_roots", len(cfg.ExtraBuildRoots),
 	)
 
@@ -195,6 +214,14 @@ func run(mcpOut *os.File) error {
 }
 
 func loadConfig(getenv func(string) string, getwd func() (string, error)) (config, error) {
+	return loadConfigWithDiscover(getenv, getwd, arduino.DiscoverCLI)
+}
+
+func loadConfigWithDiscover(
+	getenv func(string) string,
+	getwd func() (string, error),
+	discover func(string) arduino.CLIDiscoveryResult,
+) (config, error) {
 	ws := strings.TrimSpace(getenv("ARDUINO_MCP_WORKSPACE"))
 	if ws == "" {
 		wd, err := getwd()
@@ -214,10 +241,10 @@ func loadConfig(getenv func(string) string, getwd func() (string, error)) (confi
 		return config{}, err
 	}
 
-	cliBin := strings.TrimSpace(getenv("ARDUINO_MCP_CLI_PATH"))
-	if cliBin == "" {
-		cliBin = "arduino-cli"
+	if discover == nil {
+		discover = arduino.DiscoverCLI
 	}
+	cliRes := discover(getenv("ARDUINO_MCP_CLI_PATH"))
 
 	logLevelRaw := strings.ToLower(strings.TrimSpace(getenv("ARDUINO_MCP_LOG_LEVEL")))
 	if logLevelRaw == "" {
@@ -245,11 +272,12 @@ func loadConfig(getenv func(string) string, getwd func() (string, error)) (confi
 	}
 
 	return config{
-		Workspace:       ws,
-		ExtraBuildRoots: extraRoots,
-		CLIBinary:       cliBin,
-		SlogLevel:       slogLevel,
-		MemConfig:       memCfg,
+		Workspace:          ws,
+		ExtraBuildRoots:    extraRoots,
+		CLIBinary:          cliRes.Path,
+		CLIDiscoverySource: cliRes.Source,
+		SlogLevel:          slogLevel,
+		MemConfig:          memCfg,
 	}, nil
 }
 

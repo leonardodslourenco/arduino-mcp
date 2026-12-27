@@ -1,0 +1,39 @@
+{
+  "platforms": [
+    {
+      "id": "esp32:esp32",
+      "maintainer": "Espressif Systems",
+      "website": "https://github.com/espressif/arduino-esp32",
+      "installed_version": "3.1.1",
+      "latest_version": "3.2.0",
+      "releases": {
+        "3.1.1": {
+          "name": "esp32",
+          "version": "3.1.1",
+          "types": ["ESP32"],
+          "installed": true
+        },
+        "3.2.0": {
+          "name": "esp32",
+          "version": "3.2.0",
+          "types": ["ESP32"]
+        }
+      }
+    },
+    {
+      "id": "arduino:avr",
+      "maintainer": "Arduino",
+      "website": "https://www.arduino.cc/",
+      "installed_version": "1.8.6",
+      "latest_version": "1.8.6",
+      "releases": {
+        "1.8.6": {
+          "name": "Arduino AVR Boards",
+          "version": "1.8.6",
+          "types": ["Arduino"],
+          "installed": true
+        }
+      }
+    }
+  ]
+}

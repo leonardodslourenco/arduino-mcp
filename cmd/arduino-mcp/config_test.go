@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 )
 
@@ -14,10 +15,18 @@ func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
 	ws := t.TempDir()
 	extra := t.TempDir()
 
+	stubDiscover := func(envPath string) arduino.CLIDiscoveryResult {
+		if strings.TrimSpace(envPath) != "" {
+			return arduino.CLIDiscoveryResult{Path: strings.TrimSpace(envPath), Source: arduino.CLISourceEnv}
+		}
+		return arduino.CLIDiscoveryResult{Path: "arduino-cli", Source: arduino.CLISourceDefault}
+	}
+
 	// Defaults when env is empty.
-	cfg, err := loadConfig(
+	cfg, err := loadConfigWithDiscover(
 		func(string) string { return "" },
 		func() (string, error) { return ws, nil },
+		stubDiscover,
 	)
 	if err != nil {
 		t.Fatalf("loadConfig(defaults) error = %v", err)
@@ -25,8 +34,8 @@ func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
 	if cfg.Workspace != ws {
 		t.Errorf("Workspace = %q, want %q", cfg.Workspace, ws)
 	}
-	if cfg.CLIBinary != "arduino-cli" {
-		t.Errorf("CLIBinary = %q, want arduino-cli", cfg.CLIBinary)
+	if cfg.CLIBinary != "arduino-cli" || cfg.CLIDiscoverySource != arduino.CLISourceDefault {
+		t.Errorf("CLIBinary/Source = %q/%q, want arduino-cli/default", cfg.CLIBinary, cfg.CLIDiscoverySource)
 	}
 	if cfg.SlogLevel != slog.LevelInfo {
 		t.Errorf("SlogLevel = %v, want %v", cfg.SlogLevel, slog.LevelInfo)
@@ -47,14 +56,15 @@ func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
 		"ARDUINO_MCP_MEM_WARN_PCT":      "75.5",
 		"ARDUINO_MCP_MEM_CRITICAL_PCT":  "92.5",
 	}
-	cfg2, err := loadConfig(
+	cfg2, err := loadConfigWithDiscover(
 		func(k string) string { return env[k] },
 		func() (string, error) { return t.TempDir(), nil },
+		stubDiscover,
 	)
 	if err != nil {
 		t.Fatalf("loadConfig(custom) error = %v", err)
 	}
-	if cfg2.CLIBinary != "/custom/arduino-cli" || cfg2.SlogLevel != slog.LevelDebug {
+	if cfg2.CLIBinary != "/custom/arduino-cli" || cfg2.CLIDiscoverySource != arduino.CLISourceEnv || cfg2.SlogLevel != slog.LevelDebug {
 		t.Errorf("unexpected cfg2: %+v", cfg2)
 	}
 	if len(cfg2.ExtraBuildRoots) != 1 {
@@ -62,6 +72,21 @@ func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
 	}
 	if cfg2.MemConfig.WarnPct != 75.5 || cfg2.MemConfig.CriticalPct != 92.5 {
 		t.Errorf("MemConfig = %+v, want 75.5/92.5", cfg2.MemConfig)
+	}
+
+	// Auto-discovered IDE path populates CLIBinary and CLIDiscoverySource.
+	cfg3, err := loadConfigWithDiscover(
+		func(string) string { return "" },
+		func() (string, error) { return ws, nil },
+		func(string) arduino.CLIDiscoveryResult {
+			return arduino.CLIDiscoveryResult{Path: "/opt/arduino-ide/arduino-cli", Source: arduino.CLISourceArduinoIDE}
+		},
+	)
+	if err != nil {
+		t.Fatalf("loadConfig(discovered) error = %v", err)
+	}
+	if cfg3.CLIBinary != "/opt/arduino-ide/arduino-cli" || cfg3.CLIDiscoverySource != arduino.CLISourceArduinoIDE {
+		t.Errorf("unexpected cfg3 CLI discovery: %q / %q", cfg3.CLIBinary, cfg3.CLIDiscoverySource)
 	}
 }
 

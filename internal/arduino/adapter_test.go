@@ -696,3 +696,143 @@ func TestCLIAdapter_BuildPathSafetyAndBoundedErrorDetails(t *testing.T) {
 		t.Fatalf("expected upload stderr_details_truncated=true")
 	}
 }
+
+func TestCLIAdapter_CoreList(t *testing.T) {
+	t.Run("parses v1 platforms sorted by ID and extracts release names", func(t *testing.T) {
+		fixture := readFixture(t, "core_list.json")
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: fixture, ExitCode: 0}, nil
+		})
+
+		cores, err := adapter.CoreList(context.Background())
+		if err != nil {
+			t.Fatalf("CoreList failed: %v", err)
+		}
+		if len(fr.calls) != 1 || !reflect.DeepEqual(fr.calls[0].Args, []string{"core", "list", "--json"}) {
+			t.Fatalf("unexpected command call: %+v", fr.calls)
+		}
+		if fr.calls[0].MaxStdoutBytes != 4*1024*1024 {
+			t.Fatalf("MaxStdoutBytes = %d, want 4 MiB", fr.calls[0].MaxStdoutBytes)
+		}
+		if len(cores) != 2 {
+			t.Fatalf("len(cores) = %d, want 2", len(cores))
+		}
+		if cores[0].ID != "arduino:avr" || cores[0].Name != "Arduino AVR Boards" || cores[0].InstalledVersion != "1.8.6" || cores[0].Maintainer != "Arduino" {
+			t.Fatalf("unexpected cores[0]: %+v", cores[0])
+		}
+		if cores[1].ID != "esp32:esp32" || cores[1].Name != "esp32" || cores[1].InstalledVersion != "3.1.1" || cores[1].LatestVersion != "3.2.0" {
+			t.Fatalf("unexpected cores[1]: %+v", cores[1])
+		}
+	})
+
+	t.Run("name fallback order: installed_version -> latest_version -> sorted release -> top-level", func(t *testing.T) {
+		payload := []byte(`{
+			"platforms": [
+				{
+					"id": "b:latest",
+					"installed_version": "0.9.0",
+					"latest_version": "1.0.0",
+					"name": "Top Level",
+					"releases": {
+						"0.9.0": {"name": ""},
+						"1.0.0": {"name": "Latest Release Name"}
+					}
+				},
+				{
+					"id": "a:sorted",
+					"installed_version": "0.1.0",
+					"latest_version": "0.2.0",
+					"name": "Top Level",
+					"releases": {
+						"2.0.0": {"name": "Second"},
+						"1.0.0": {"name": "First"}
+					}
+				},
+				{
+					"id": "c:top",
+					"installed_version": "1.0.0",
+					"name": "Fallback Top Name"
+				}
+			]
+		}`)
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: payload, ExitCode: 0}, nil
+		})
+
+		cores, err := adapter.CoreList(context.Background())
+		if err != nil {
+			t.Fatalf("CoreList failed: %v", err)
+		}
+		if len(cores) != 3 {
+			t.Fatalf("len(cores) = %d, want 3", len(cores))
+		}
+		if cores[0].ID != "a:sorted" || cores[0].Name != "First" {
+			t.Errorf("cores[0] = %+v, want a:sorted / First", cores[0])
+		}
+		if cores[1].ID != "b:latest" || cores[1].Name != "Latest Release Name" {
+			t.Errorf("cores[1] = %+v, want b:latest / Latest Release Name", cores[1])
+		}
+		if cores[2].ID != "c:top" || cores[2].Name != "Fallback Top Name" {
+			t.Errorf("cores[2] = %+v, want c:top / Fallback Top Name", cores[2])
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty object", `{}`},
+		{"null platforms", `{"platforms": null}`},
+		{"empty platforms", `{"platforms": []}`},
+	} {
+		t.Run("accepts "+tc.name+" as empty slice", func(t *testing.T) {
+			adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+				return execx.CommandResult{Stdout: []byte(tc.body), ExitCode: 0}, nil
+			})
+			cores, err := adapter.CoreList(context.Background())
+			if err != nil {
+				t.Fatalf("CoreList(%s) error = %v", tc.name, err)
+			}
+			if cores == nil || len(cores) != 0 {
+				t.Fatalf("CoreList(%s) = %#v, want non-nil empty slice", tc.name, cores)
+			}
+		})
+	}
+
+	t.Run("rejects legacy v0 top-level array", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: []byte(`[{"id":"arduino:avr"}]`), ExitCode: 0}, nil
+		})
+		_, err := adapter.CoreList(context.Background())
+		if !domain.IsCode(err, domain.ErrParseJSON) {
+			t.Fatalf("v0 CoreList error = %v, want ErrParseJSON", err)
+		}
+	})
+
+	t.Run("returns ErrInternal on non-zero exit", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stderr: []byte("boom"), ExitCode: 1}, nil
+		})
+		if _, err := adapter.CoreList(context.Background()); !domain.IsCode(err, domain.ErrInternal) {
+			t.Fatalf("non-zero exit error = %v, want ErrInternal", err)
+		}
+	})
+
+	t.Run("returns ErrOutputTruncated on truncated stdout", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: []byte(`{"platforms":[`), StdoutTruncated: true}, nil
+		})
+		if _, err := adapter.CoreList(context.Background()); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("truncated CoreList error = %v, want ErrOutputTruncated", err)
+		}
+	})
+
+	t.Run("returns ErrParseJSON on invalid JSON", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: []byte(`{invalid`), ExitCode: 0}, nil
+		})
+		if _, err := adapter.CoreList(context.Background()); !domain.IsCode(err, domain.ErrParseJSON) {
+			t.Fatalf("invalid JSON error = %v, want ErrParseJSON", err)
+		}
+	})
+}
