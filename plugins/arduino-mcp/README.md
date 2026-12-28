@@ -4,7 +4,7 @@
 
 # Arduino MCP Plugin
 
-Antigravity plugin bundling the `arduino-mcp` stdio MCP server (`v1.3.0`), operational skills, and safety rules.
+Antigravity plugin bundling the `arduino-mcp` stdio MCP server (`v1.3.1`), operational skills, and safety rules.
 
 See the main [repository README](../../README.md) for architecture, workflows, security guarantees, and full technical reference.
 

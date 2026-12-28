@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,21 +21,23 @@ import (
 )
 
 const (
-	defaultBinaryPath         = "arduino-cli"
-	defaultMetadataTimeout    = 15 * time.Second
-	defaultCompileTimeout     = 180 * time.Second
-	defaultUploadTimeout      = 120 * time.Second
-	defaultLibSearchTimeout   = 30 * time.Second
-	defaultCoreInstallTimeout = 300 * time.Second
-	defaultLibInstallTimeout  = 180 * time.Second
-	defaultMetadataCap        = 2 * 1024 * 1024
-	defaultBuildOutputCap     = 4 * 1024 * 1024
-	defaultBoardListAllCap    = 8 * 1024 * 1024
-	defaultLibSearchCap       = 16 * 1024 * 1024
-	defaultLibSearchLimit     = 25
-	maxLibSearchLimit         = 100
-	maxBoardQueryLength       = 128
-	maxErrorDetailBytes       = 64 * 1024
+	defaultBinaryPath          = "arduino-cli"
+	defaultMetadataTimeout     = 15 * time.Second
+	defaultCompileTimeout      = 180 * time.Second
+	defaultUploadTimeout       = 120 * time.Second
+	defaultLibSearchTimeout    = 30 * time.Second
+	defaultCoreInstallTimeout  = 300 * time.Second
+	defaultLibInstallTimeout   = 180 * time.Second
+	defaultMetadataCap         = 2 * 1024 * 1024
+	defaultBuildOutputCap      = 4 * 1024 * 1024
+	defaultBoardListAllCap     = 128 * 1024 * 1024
+	defaultBoardListAllTimeout = 30 * time.Second
+	maxBoardListAllEntries     = 20000
+	defaultLibSearchCap        = 16 * 1024 * 1024
+	defaultLibSearchLimit      = 25
+	maxLibSearchLimit          = 100
+	maxBoardQueryLength        = 128
+	maxErrorDetailBytes        = 64 * 1024
 )
 
 const unsafeInstallEnvKey = "ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL"
@@ -792,13 +795,30 @@ func (a *CLIAdapter) BoardListAll(ctx context.Context, req BoardListAllRequest) 
 	if query != "" {
 		args = append(args, query)
 	}
-	res, err := a.runner.Run(ctx, execx.CommandSpec{
+	spec := execx.CommandSpec{
 		Binary:         a.binaryPath,
 		Args:           args,
-		Timeout:        defaultMetadataTimeout,
+		Timeout:        defaultBoardListAllTimeout,
 		MaxStdoutBytes: defaultBoardListAllCap,
 		MaxStderrBytes: defaultMetadataCap,
-	})
+	}
+
+	var (
+		res      execx.CommandResult
+		boards   []BoardSummary
+		parseErr error
+	)
+	if sr, ok := a.runner.(execx.StreamingCommandRunner); ok {
+		res, err = sr.RunStream(ctx, spec, func(r io.Reader) error {
+			boards, parseErr = parseBoardListAllStream(r)
+			return parseErr
+		})
+	} else {
+		res, err = a.runner.Run(ctx, spec)
+		if err == nil && !res.StdoutTruncated && res.ExitCode == 0 {
+			boards, parseErr = parseBoardListAllStream(bytes.NewReader(res.Stdout))
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -812,33 +832,35 @@ func (a *CLIAdapter) BoardListAll(ctx context.Context, req BoardListAllRequest) 
 			"Verify your arduino-cli installation and board package index.",
 		).WithDetails(commandFailureDetails(res))
 	}
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	return boards, nil
+}
 
-	trimmed := bytes.TrimSpace(res.Stdout)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
-		return nil, domain.NewError(
-			domain.ErrParseJSON,
-			"incompatible arduino-cli v0.x board listall JSON shape (top-level array)",
-			"Upgrade to arduino-cli >= 1.0.",
-		)
+// parseBoardListAllStream decodes `arduino-cli board listall --json` incrementally
+// so redundant nested `platform.release.boards` arrays are skipped without buffering
+// the full stdout payload in memory.
+func parseBoardListAllStream(r io.Reader) ([]BoardSummary, error) {
+	type rawBoardEntry struct {
+		Name     string `json:"name"`
+		FQBN     string `json:"fqbn"`
+		Hidden   bool   `json:"hidden"`
+		Platform struct {
+			Metadata struct {
+				ID         string `json:"id"`
+				Maintainer string `json:"maintainer"`
+			} `json:"metadata"`
+			Release struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"release"`
+		} `json:"platform"`
 	}
-	var payload struct {
-		Boards []struct {
-			Name     string `json:"name"`
-			FQBN     string `json:"fqbn"`
-			Hidden   bool   `json:"hidden"`
-			Platform struct {
-				Metadata struct {
-					ID         string `json:"id"`
-					Maintainer string `json:"maintainer"`
-				} `json:"metadata"`
-				Release struct {
-					Name    string `json:"name"`
-					Version string `json:"version"`
-				} `json:"release"`
-			} `json:"platform"`
-		} `json:"boards"`
-	}
-	if err := json.Unmarshal(trimmed, &payload); err != nil {
+
+	dec := json.NewDecoder(r)
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, domain.WrapError(
 			domain.ErrParseJSON,
 			"failed to parse arduino-cli board listall JSON output",
@@ -846,18 +868,144 @@ func (a *CLIAdapter) BoardListAll(ctx context.Context, req BoardListAllRequest) 
 			err,
 		)
 	}
-	boards := make([]BoardSummary, 0, len(payload.Boards))
-	for _, b := range payload.Boards {
-		boards = append(boards, BoardSummary{
-			Name:            b.Name,
-			FQBN:            b.FQBN,
-			PlatformID:      b.Platform.Metadata.ID,
-			PlatformName:    b.Platform.Release.Name,
-			PlatformVersion: b.Platform.Release.Version,
-			Maintainer:      b.Platform.Metadata.Maintainer,
-			Hidden:          b.Hidden,
-		})
+	if delim, ok := tok.(json.Delim); ok && delim == '[' {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"incompatible arduino-cli v0.x board listall JSON shape (top-level array)",
+			"Upgrade to arduino-cli >= 1.0.",
+		)
 	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli board listall JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+		)
+	}
+
+	boards := make([]BoardSummary, 0)
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return nil, domain.WrapError(
+				domain.ErrParseJSON,
+				"failed to parse arduino-cli board listall JSON output",
+				"Ensure arduino-cli >= 1.0 is installed.",
+				keyErr,
+			)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, domain.NewError(
+				domain.ErrParseJSON,
+				"failed to parse arduino-cli board listall JSON output",
+				"Ensure arduino-cli >= 1.0 is installed.",
+			)
+		}
+		if key != "boards" {
+			if skipErr := skipJSONValue(dec); skipErr != nil {
+				return nil, domain.WrapError(
+					domain.ErrParseJSON,
+					"failed to parse arduino-cli board listall JSON output",
+					"Ensure arduino-cli >= 1.0 is installed.",
+					skipErr,
+				)
+			}
+			continue
+		}
+
+		boards = boards[:0]
+		valTok, valErr := dec.Token()
+		if valErr != nil {
+			return nil, domain.WrapError(
+				domain.ErrParseJSON,
+				"failed to parse arduino-cli board listall JSON output",
+				"Ensure arduino-cli >= 1.0 is installed.",
+				valErr,
+			)
+		}
+		if valTok == nil {
+			continue
+		}
+		if delim, ok := valTok.(json.Delim); !ok || delim != '[' {
+			return nil, domain.NewError(
+				domain.ErrParseJSON,
+				"failed to parse arduino-cli board listall JSON output",
+				"Ensure arduino-cli >= 1.0 is installed.",
+			)
+		}
+		for dec.More() {
+			if len(boards) >= maxBoardListAllEntries {
+				return nil, domain.NewError(
+					domain.ErrOutputTruncated,
+					fmt.Sprintf("arduino-cli board listall returned more than %d boards", maxBoardListAllEntries),
+					"Filter results using the query parameter or inspect installed board packages.",
+				)
+			}
+			var b rawBoardEntry
+			if decErr := dec.Decode(&b); decErr != nil {
+				return nil, domain.WrapError(
+					domain.ErrParseJSON,
+					"failed to parse arduino-cli board listall JSON output",
+					"Ensure arduino-cli >= 1.0 is installed.",
+					decErr,
+				)
+			}
+			boards = append(boards, BoardSummary{
+				Name:            b.Name,
+				FQBN:            b.FQBN,
+				PlatformID:      b.Platform.Metadata.ID,
+				PlatformName:    b.Platform.Release.Name,
+				PlatformVersion: b.Platform.Release.Version,
+				Maintainer:      b.Platform.Metadata.Maintainer,
+				Hidden:          b.Hidden,
+			})
+		}
+		endArrTok, endArrErr := dec.Token()
+		if endArrErr != nil {
+			return nil, domain.WrapError(
+				domain.ErrParseJSON,
+				"failed to parse arduino-cli board listall JSON output",
+				"Ensure arduino-cli >= 1.0 is installed.",
+				endArrErr,
+			)
+		}
+		if delim, ok := endArrTok.(json.Delim); !ok || delim != ']' {
+			return nil, domain.NewError(
+				domain.ErrParseJSON,
+				"failed to parse arduino-cli board listall JSON output",
+				"Ensure arduino-cli >= 1.0 is installed.",
+			)
+		}
+	}
+
+	endObjTok, endObjErr := dec.Token()
+	if endObjErr != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli board listall JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			endObjErr,
+		)
+	}
+	if delim, ok := endObjTok.(json.Delim); !ok || delim != '}' {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli board listall JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+		)
+	}
+
+	// Ensure no unexpected trailing non-whitespace tokens follow the top-level object.
+	if _, trailErr := dec.Token(); trailErr != io.EOF {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"unexpected trailing data in arduino-cli board listall JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			trailErr,
+		)
+	}
+
 	sort.Slice(boards, func(i, j int) bool {
 		if boards[i].FQBN != boards[j].FQBN {
 			return boards[i].FQBN < boards[j].FQBN
@@ -865,6 +1013,45 @@ func (a *CLIAdapter) BoardListAll(ctx context.Context, req BoardListAllRequest) 
 		return boards[i].Name < boards[j].Name
 	})
 	return boards, nil
+}
+
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	if delim != '{' && delim != '[' {
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+	stack := []json.Delim{delim}
+	for len(stack) > 0 {
+		tok, err = dec.Token()
+		if err != nil {
+			return err
+		}
+		d, isDelim := tok.(json.Delim)
+		if !isDelim {
+			continue
+		}
+		switch d {
+		case '{', '[':
+			stack = append(stack, d)
+		case '}', ']':
+			want := json.Delim('{')
+			if d == ']' {
+				want = '['
+			}
+			if stack[len(stack)-1] != want {
+				return fmt.Errorf("mismatched JSON delimiter %q", d)
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return nil
 }
 
 // BoardDetails queries `arduino-cli board details --json -b <fqbn>` and returns compact board metadata.

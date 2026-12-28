@@ -94,7 +94,7 @@ arduino-mcp init --client cursor --write
 
 Supported targets: `antigravity`, `claude`, `cursor`, `generic`.
 
-**Antigravity Plugin Bundle:** A self-contained plugin (`plugin.json` `v1.3.0`, `mcp_config.json`, `skills/`, `rules/AGENTS.md`) lives in [`plugins/arduino-mcp/`](plugins/arduino-mcp/). Validate it with:
+**Antigravity Plugin Bundle:** A self-contained plugin (`plugin.json` `v1.3.1`, `mcp_config.json`, `skills/`, `rules/AGENTS.md`) lives in [`plugins/arduino-mcp/`](plugins/arduino-mcp/). Validate it with:
 
 ```bash
 agy plugin validate --strict ./plugins/arduino-mcp
@@ -244,7 +244,7 @@ Managed builds default to `<owning-root>/.arduino-mcp/build/<sketch-hash>` (igno
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"demo-client","version":"1.0.0"}}}
 
 // <- stdout
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"logging":{},"tools":{"listChanged":true}},"protocolVersion":"2025-11-25","serverInfo":{"name":"arduino-mcp","title":"Arduino MCP","version":"1.3.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"logging":{},"tools":{"listChanged":true}},"protocolVersion":"2025-11-25","serverInfo":{"name":"arduino-mcp","title":"Arduino MCP","version":"1.3.1"}}}
 
 // -> stdin (tools/call: serial_diagnose with invalid port)
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"serial_diagnose","arguments":{"port":"INVALID"}}}
@@ -253,7 +253,7 @@ Managed builds default to `<owning-root>/.arduino-mcp/build/<sketch-hash>` (igno
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"code\":\"VALIDATION_ERROR\",\"message\":\"invalid Windows serial port \\\"INVALID\\\"\",\"hint\":\"Windows serial ports must match COM1..COM999 or \\\\\\\\.\\\\COM1..\\\\\\\\.\\\\COM999.\"}"}],"isError":true}}
 
 // <- stderr (isolated structured slog JSON)
-{"time":"2026-12-27T21:00:00.0000000Z","level":"INFO","msg":"starting arduino-mcp stdio server","version":"1.3.0","workspace":"C:\\workspace\\arduino-mcp","cli_binary":"arduino-cli","extra_build_roots":0}
+{"time":"2026-12-27T21:00:00.0000000Z","level":"INFO","msg":"starting arduino-mcp stdio server","version":"1.3.1","workspace":"C:\\workspace\\arduino-mcp","cli_binary":"arduino-cli","extra_build_roots":0}
 ```
 
 </details>

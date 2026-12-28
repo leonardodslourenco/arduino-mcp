@@ -2,7 +2,9 @@ package execx_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -70,6 +72,38 @@ func TestHelperProcess(t *testing.T) {
 			fmt.Fprintln(os.Stdout, kv)
 		}
 		os.Exit(0)
+	case "stream-bytes":
+		total, _ := strconv.Atoi(args[idx+1])
+		chunk := []byte(strings.Repeat("B", 32*1024))
+		for remaining := total; remaining > 0; {
+			n := len(chunk)
+			if n > remaining {
+				n = remaining
+			}
+			if _, err := os.Stdout.Write(chunk[:n]); err != nil {
+				os.Exit(1)
+			}
+			remaining -= n
+		}
+		os.Exit(0)
+	case "stream-exit":
+		outLen, _ := strconv.Atoi(args[idx+1])
+		errLen, _ := strconv.Atoi(args[idx+2])
+		code, _ := strconv.Atoi(args[idx+3])
+		if outLen > 0 {
+			_, _ = os.Stdout.Write([]byte(strings.Repeat("O", outLen)))
+		}
+		if errLen > 0 {
+			_, _ = os.Stderr.Write([]byte(strings.Repeat("E", errLen)))
+		}
+		os.Exit(code)
+	case "stream-infinite":
+		chunk := []byte(strings.Repeat("Z", 64*1024))
+		for {
+			if _, err := os.Stdout.Write(chunk); err != nil {
+				os.Exit(0)
+			}
+		}
 	default:
 		os.Exit(99)
 	}
@@ -271,4 +305,132 @@ func TestOSRunner_PreStartDeadlineTimeout(t *testing.T) {
 	if !res.TimedOut || res.ExitCode != -1 {
 		t.Fatalf("expected TimedOut=true ExitCode=-1, got %+v", res)
 	}
+}
+
+func TestOSRunner_RunStream(t *testing.T) {
+	runner := execx.NewOSRunner(nil)
+	var _ execx.StreamingCommandRunner = runner
+
+	t.Run("streams >10 MiB stdout cleanly", func(t *testing.T) {
+		const wantBytes = 12 * 1024 * 1024
+		spec := helperSpec("stream-bytes", strconv.Itoa(wantBytes))
+		spec.MaxStdoutBytes = 16 * 1024 * 1024
+
+		var got int64
+		res, err := runner.RunStream(context.Background(), spec, func(r io.Reader) error {
+			n, copyErr := io.Copy(io.Discard, r)
+			got = n
+			return copyErr
+		})
+		if err != nil {
+			t.Fatalf("RunStream(>10 MiB) error = %v", err)
+		}
+		if got != wantBytes {
+			t.Fatalf("streamed %d bytes, want %d", got, wantBytes)
+		}
+		if res.ExitCode != 0 || res.StdoutTruncated || res.TimedOut {
+			t.Fatalf("unexpected result flags: exit=%d stdoutTrunc=%v timedOut=%v", res.ExitCode, res.StdoutTruncated, res.TimedOut)
+		}
+		if len(res.Stdout) != 64*1024 {
+			t.Fatalf("stdout prefix len = %d, want 64 KiB cap", len(res.Stdout))
+		}
+	})
+
+	t.Run("exceeding MaxStdoutBytes truncates without deadlock", func(t *testing.T) {
+		spec := helperSpec("stream-infinite")
+		spec.MaxStdoutBytes = 128 * 1024
+		spec.Timeout = 5 * time.Second
+
+		start := time.Now()
+		var got int64
+		res, err := runner.RunStream(context.Background(), spec, func(r io.Reader) error {
+			n, copyErr := io.Copy(io.Discard, r)
+			got = n
+			return copyErr
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("RunStream(overflow) unexpected error = %v", err)
+		}
+		if !res.StdoutTruncated {
+			t.Fatalf("expected StdoutTruncated=true, got %+v", res)
+		}
+		if got != int64(spec.MaxStdoutBytes) {
+			t.Fatalf("consumer read %d bytes, want exact cap %d", got, spec.MaxStdoutBytes)
+		}
+		if len(res.Stdout) != 64*1024 {
+			t.Fatalf("stdout prefix len = %d, want 64 KiB", len(res.Stdout))
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("RunStream(overflow) took too long (%v); possible deadlock", elapsed)
+		}
+	})
+
+	t.Run("early consumer error on large producer cancels without deadlock", func(t *testing.T) {
+		sentinel := errors.New("early parse failure")
+		spec := helperSpec("stream-infinite")
+		spec.MaxStdoutBytes = 64 * 1024 * 1024
+		spec.Timeout = 5 * time.Second
+
+		start := time.Now()
+		res, err := runner.RunStream(context.Background(), spec, func(r io.Reader) error {
+			var buf [128]byte
+			_, _ = io.ReadFull(r, buf[:])
+			return sentinel
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("RunStream(early error) err = %v, want %v", err, sentinel)
+		}
+		if res.TimedOut || res.StdoutTruncated {
+			t.Fatalf("unexpected flags on early consumer abort: timedOut=%v trunc=%v", res.TimedOut, res.StdoutTruncated)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("RunStream(early error) took too long (%v); possible deadlock", elapsed)
+		}
+	})
+
+	t.Run("non-zero exit preserves ExitCode and bounded prefix even when consumer errors", func(t *testing.T) {
+		spec := helperSpec("stream-exit", "1024", "4096", "23")
+		spec.MaxStdoutBytes = 1024 * 1024
+		spec.MaxStderrBytes = 256
+
+		res, err := runner.RunStream(context.Background(), spec, func(io.Reader) error {
+			return errors.New("json parse error on non-zero exit")
+		})
+		if err != nil {
+			t.Fatalf("RunStream(non-zero exit) expected nil runner error, got %v", err)
+		}
+		if res.ExitCode != 23 {
+			t.Fatalf("ExitCode = %d, want 23", res.ExitCode)
+		}
+		if len(res.Stdout) != 1024 {
+			t.Fatalf("stdout prefix len = %d, want 1024", len(res.Stdout))
+		}
+		if len(res.Stderr) != 256 || !res.StderrTruncated {
+			t.Fatalf("stderr bounding mismatch: len=%d truncated=%v", len(res.Stderr), res.StderrTruncated)
+		}
+	})
+
+	t.Run("timeout returns ErrTimeout", func(t *testing.T) {
+		spec := helperSpec("sleep")
+		spec.Timeout = 200 * time.Millisecond
+
+		res, err := runner.RunStream(context.Background(), spec, func(r io.Reader) error {
+			_, copyErr := io.Copy(io.Discard, r)
+			return copyErr
+		})
+		if !domain.IsCode(err, domain.ErrTimeout) {
+			t.Fatalf("RunStream(sleep) error = %v, want ErrTimeout", err)
+		}
+		if !res.TimedOut || res.ExitCode != -1 {
+			t.Fatalf("expected TimedOut=true ExitCode=-1, got %+v", res)
+		}
+	})
+
+	t.Run("nil consumer returns ErrValidation", func(t *testing.T) {
+		if _, err := runner.RunStream(context.Background(), helperSpec("echo"), nil); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("RunStream(nil) error = %v, want ErrValidation", err)
+		}
+	})
 }
