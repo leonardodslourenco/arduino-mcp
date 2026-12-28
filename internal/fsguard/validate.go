@@ -2,7 +2,9 @@ package fsguard
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -11,19 +13,24 @@ import (
 )
 
 const (
-	maxFQBNLength = 256
-	maxPortLength = 128
+	maxFQBNLength = 1024
+	maxPortLength = 256
 )
 
 var (
-	fqbnRegex    = regexp.MustCompile(`^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+(:[a-zA-Z0-9_=-]+(,[a-zA-Z0-9_=-]+)*)?$`)
-	winPortRegex = regexp.MustCompile(`^(?i)(\\\\\.\\)?COM([1-9][0-9]{0,2})$`)
-	unixPortRe   = regexp.MustCompile(`^/dev/(tty(USB|ACM|AMA|S)[0-9]+|tty\.[A-Za-z0-9._-]+|cu\.[A-Za-z0-9._-]+)$`)
-	hexAddrRegex = regexp.MustCompile(`^0x[0-9a-fA-F]{8}$`)
+	fqbnBaseRegex   = regexp.MustCompile(`^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$`)
+	fqbnOptKeyRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+	fqbnOptValRegex = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	winPortRegex    = regexp.MustCompile(`^(?i)(\\\\\.\\)?COM([1-9][0-9]{0,2})$`)
+	unixPortRe      = regexp.MustCompile(`^/dev/(tty(USB|ACM|AMA|S)[0-9]+|tty\.[A-Za-z0-9._-]+|cu\.[A-Za-z0-9._-]+|serial/by-(id|path)/[A-Za-z0-9_][A-Za-z0-9._:+-]*)$`)
+	hexAddrRegex    = regexp.MustCompile(`^0x[0-9a-fA-F]{8}$`)
+
+	// evalSymlinks is an injectable hook for unit testing Linux /dev/serial/by-{id,path}/* canonicalization.
+	evalSymlinks = filepath.EvalSymlinks
 )
 
 // ValidateFQBN validates an Arduino Fully Qualified Board Name against the
-// strict vendor:arch:board[:options] allowlist.
+// strict vendor:arch:board[:key=val,...] allowlist.
 func ValidateFQBN(fqbn string) error {
 	if fqbn == "" {
 		return domain.NewError(
@@ -46,12 +53,54 @@ func ValidateFQBN(fqbn string) error {
 			"Provide a valid FQBN in vendor:arch:board[:options] format.",
 		)
 	}
-	if hasControlOrWhitespace(fqbn) || !fqbnRegex.MatchString(fqbn) {
+	if hasControlOrWhitespace(fqbn) || strings.Contains(fqbn, "..") {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("invalid FQBN %q", fqbn),
+			"FQBN must match vendor:arch:board[:key=val,...] with no whitespace, '..', or shell characters.",
+		)
+	}
+	parts := strings.SplitN(fqbn, ":", 4)
+	if len(parts) < 3 {
 		return domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("invalid FQBN %q", fqbn),
 			"FQBN must match vendor:arch:board[:key=val,...] with no whitespace or shell characters.",
 		)
+	}
+	base := parts[0] + ":" + parts[1] + ":" + parts[2]
+	if !fqbnBaseRegex.MatchString(base) {
+		return domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("invalid FQBN %q", fqbn),
+			"FQBN must match vendor:arch:board[:key=val,...] with no whitespace or shell characters.",
+		)
+	}
+	if len(parts) == 4 {
+		if parts[3] == "" {
+			return domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("invalid FQBN %q: empty options segment", fqbn),
+				"Remove the trailing ':' or provide valid key=val options.",
+			)
+		}
+		for _, pair := range strings.Split(parts[3], ",") {
+			if strings.Count(pair, "=") != 1 {
+				return domain.NewError(
+					domain.ErrValidation,
+					fmt.Sprintf("invalid FQBN option %q in %q", pair, fqbn),
+					"FQBN options must be comma-separated key=val pairs.",
+				)
+			}
+			key, val, _ := strings.Cut(pair, "=")
+			if !fqbnOptKeyRegex.MatchString(key) || !fqbnOptValRegex.MatchString(val) || strings.Contains(val, "..") || val == "." {
+				return domain.NewError(
+					domain.ErrValidation,
+					fmt.Sprintf("invalid FQBN option %q in %q", pair, fqbn),
+					"FQBN option keys must be alphanumeric (allowing internal '_'/'-') and values must match [a-zA-Z0-9._-]+ without '..' or bare '.'.",
+				)
+			}
+		}
 	}
 	return nil
 }
@@ -84,7 +133,7 @@ func ValidatePortForOS(port, goos string) error {
 		return domain.NewError(
 			domain.ErrValidation,
 			fmt.Sprintf("invalid Unix serial port %q", port),
-			"Unix serial ports must match /dev/ttyUSB*, /dev/ttyACM*, /dev/ttyAMA*, /dev/ttyS*, /dev/tty.*, or /dev/cu.*.",
+			"Unix serial ports must match /dev/ttyUSB*, /dev/ttyACM*, /dev/ttyAMA*, /dev/ttyS*, /dev/tty.*, /dev/cu.*, /dev/serial/by-id/*, or /dev/serial/by-path/*.",
 		)
 	}
 	return nil
@@ -103,6 +152,29 @@ func NormalizePortKeyForOS(port, goos string) (string, error) {
 	if goos == "windows" {
 		trimmed := strings.TrimPrefix(port, `\\.\`)
 		return strings.ToUpper(trimmed), nil
+	}
+	if goos == "linux" && (strings.HasPrefix(port, "/dev/serial/by-id/") || strings.HasPrefix(port, "/dev/serial/by-path/")) {
+		target, err := evalSymlinks(port)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return path.Clean(port), nil
+			}
+			return "", domain.WrapError(
+				domain.ErrValidation,
+				fmt.Sprintf("failed to resolve serial port symlink %q", port),
+				"Verify the serial device symlink exists and points to a valid serial device.",
+				err,
+			)
+		}
+		if err := ValidatePortForOS(target, goos); err != nil {
+			return "", domain.WrapError(
+				domain.ErrValidation,
+				fmt.Sprintf("serial port symlink %q resolves to invalid target %q", port, target),
+				"Serial device symlinks must resolve to a valid /dev/tty* serial device.",
+				err,
+			)
+		}
+		return path.Clean(target), nil
 	}
 	return path.Clean(port), nil
 }

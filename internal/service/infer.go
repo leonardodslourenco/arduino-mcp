@@ -18,9 +18,33 @@ import (
 
 const maxSketchYAMLBytes = 256 * 1024
 
+type boardListCache struct {
+	loaded bool
+	ports  []arduino.DetectedPort
+}
+
+func (c *boardListCache) get(ctx context.Context, cli arduino.Client) ([]arduino.DetectedPort, error) {
+	if c != nil && c.loaded {
+		return c.ports, nil
+	}
+	ports, err := cli.BoardList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c != nil {
+		c.loaded = true
+		c.ports = ports
+	}
+	return ports, nil
+}
+
 // resolveFQBN determines the target FQBN using the precedence:
 // explicit > sketch.yaml > latest .arduino-mcp-manifest.json > unique detected board.
 func (s *DoctorService) resolveFQBN(ctx context.Context, explicitFQBN, sketchAbs, buildAbs, preferredPort string) (string, error) {
+	return s.resolveFQBNWithCache(ctx, explicitFQBN, sketchAbs, buildAbs, preferredPort, nil)
+}
+
+func (s *DoctorService) resolveFQBNWithCache(ctx context.Context, explicitFQBN, sketchAbs, buildAbs, preferredPort string, blCache *boardListCache) (string, error) {
 	if strings.TrimSpace(explicitFQBN) != "" {
 		if err := fsguard.ValidateFQBN(explicitFQBN); err != nil {
 			return "", err
@@ -71,11 +95,12 @@ func (s *DoctorService) resolveFQBN(ctx context.Context, explicitFQBN, sketchAbs
 	}
 
 	// Priority 3: Unique detected board via arduino-cli board list.
-	detected, err := s.cli.BoardList(ctx)
+	detected, err := blCache.get(ctx, s.cli)
 	if err != nil {
 		return "", err
 	}
 
+	preferredPort = strings.TrimSpace(preferredPort)
 	if preferredPort != "" {
 		wantKey, kErr := fsguard.NormalizePortKey(preferredPort)
 		if kErr != nil {
@@ -184,6 +209,10 @@ func uniqueSortedFQBNs(detected []arduino.DetectedPort) []string {
 // resolvePort determines the target serial port using the precedence:
 // explicit > unique active monitor session > unique valid detected board_list port.
 func (s *DoctorService) resolvePort(ctx context.Context, explicitPort string) (string, error) {
+	return s.resolvePortWithCache(ctx, explicitPort, nil)
+}
+
+func (s *DoctorService) resolvePortWithCache(ctx context.Context, explicitPort string, blCache *boardListCache) (string, error) {
 	if strings.TrimSpace(explicitPort) != "" {
 		if err := fsguard.ValidatePort(explicitPort); err != nil {
 			return "", err
@@ -232,7 +261,7 @@ func (s *DoctorService) resolvePort(ctx context.Context, explicitPort string) (s
 	}
 
 	// Priority 2: Unique valid detected serial port via board_list.
-	detected, err := s.cli.BoardList(ctx)
+	detected, err := blCache.get(ctx, s.cli)
 	if err != nil {
 		return "", err
 	}
@@ -318,7 +347,7 @@ func readFQBNFromSketchYAML(sketchAbs string) (string, bool, error) {
 		)
 	}
 
-	f, err := root.Open(name)
+	f, err := fsguard.OpenRootRegularNoFollow(root, name)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", false, nil

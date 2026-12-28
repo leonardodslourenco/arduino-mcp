@@ -1049,6 +1049,67 @@ func TestCoordinator_WriteMonitor(t *testing.T) {
 			t.Fatalf("WithUploadLock failed: %v", err)
 		}
 	})
+
+	t.Run("canceled context fast-fails before acquiring writeMu", func(t *testing.T) {
+		port := newFakeSerialPort()
+		writeStarted := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		port.onWrite = func(b []byte) (int, error) {
+			close(writeStarted)
+			<-releaseWrite
+			return len(b), nil
+		}
+		opener := newFakeSerialOpener()
+		opener.onOpen = func(context.Context, OpenConfig) (SerialPort, error) { return port, nil }
+		coord := NewPortCoordinator(opener)
+		defer func() { _ = coord.CloseAll(context.Background()) }()
+
+		if _, err := coord.StartMonitor(context.Background(), StartRequest{Port: p, BaudRate: 115200}); err != nil {
+			t.Fatal(err)
+		}
+		holderDone := make(chan error, 1)
+		go func() {
+			_, err := coord.WriteMonitor(context.Background(), WriteRequest{Port: p, Data: "hold"})
+			holderDone <- err
+		}()
+		<-writeStarted
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		doneCh := make(chan error, 1)
+		go func() {
+			_, wErr := coord.WriteMonitor(canceledCtx, WriteRequest{Port: p, Data: "fast-fail"})
+			if !errors.Is(wErr, context.Canceled) {
+				doneCh <- fmt.Errorf("WriteMonitor with canceled ctx err = %v, want context.Canceled", wErr)
+				return
+			}
+			_, rErr := coord.ResetMonitor(canceledCtx, ResetRequest{Port: p, Mode: ResetModeESP32, PulseMS: 10})
+			if !errors.Is(rErr, context.Canceled) {
+				doneCh <- fmt.Errorf("ResetMonitor with canceled ctx err = %v, want context.Canceled", rErr)
+				return
+			}
+			doneCh <- nil
+		}()
+
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				close(releaseWrite)
+				<-holderDone
+				t.Fatal(err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			close(releaseWrite)
+			<-holderDone
+			t.Fatal("canceled ctx waited on writeMu instead of fast-failing")
+		}
+
+		close(releaseWrite)
+		if err := <-holderDone; err != nil {
+			t.Fatalf("holder WriteMonitor failed: %v", err)
+		}
+	})
 }
 
 func TestCoordinator_ResetMonitor(t *testing.T) {

@@ -468,6 +468,10 @@ func (c *PortCoordinator) WriteMonitor(ctx context.Context, req WriteRequest) (W
 		)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return WriteResult{}, err
+	}
+
 	s, port, sessionCtx, rawPort, err := c.acquireActivePortForWrite(key, req.Port, "write")
 	if err != nil {
 		return WriteResult{}, err
@@ -543,6 +547,10 @@ func (c *PortCoordinator) ResetMonitor(ctx context.Context, req ResetRequest) (R
 	}
 	pulseMS, err := validateResetPulseMS(req.PulseMS)
 	if err != nil {
+		return ResetResult{}, err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return ResetResult{}, err
 	}
 

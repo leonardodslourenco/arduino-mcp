@@ -645,8 +645,8 @@ func TestCLIAdapter_BuildPathSafetyAndBoundedErrorDetails(t *testing.T) {
 		t.Fatalf("build_path regular file err = %v, want ErrValidation", err)
 	}
 
-	// 5. Oversized compile & upload error details bounded to trailing 64 KiB.
-	hugeErr := strings.Repeat("E", 80*1024) + "TAIL_MARKER"
+	// 5. Oversized compile & upload error details bounded to 64 KiB preserving head and tail.
+	hugeErr := "HEAD_MARKER:" + strings.Repeat("E", 80*1024) + ":TAIL_MARKER"
 	failAdapter, _, _, failSketch := newTestAdapter(t, func(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
 		if len(spec.Args) > 0 && spec.Args[0] == "upload" {
 			return execx.CommandResult{
@@ -669,8 +669,8 @@ func TestCLIAdapter_BuildPathSafetyAndBoundedErrorDetails(t *testing.T) {
 		t.Fatalf("expected DoctorError from failed Compile, got %v", cErr)
 	}
 	compErr, _ := docC.Details["compiler_err"].(string)
-	if len(compErr) > 64*1024 || !strings.HasSuffix(compErr, "TAIL_MARKER") {
-		t.Fatalf("compiler_err not tail-bounded: len=%d", len(compErr))
+	if len(compErr) > 64*1024 || !strings.HasPrefix(compErr, "HEAD_MARKER:") || !strings.HasSuffix(compErr, ":TAIL_MARKER") || !strings.Contains(compErr, "[truncated ") {
+		t.Fatalf("compiler_err not head+tail bounded: len=%d", len(compErr))
 	}
 	if trunc, _ := docC.Details["compiler_err_details_truncated"].(bool); !trunc {
 		t.Fatalf("expected compiler_err_details_truncated=true, details=%v", docC.Details)
@@ -689,8 +689,8 @@ func TestCLIAdapter_BuildPathSafetyAndBoundedErrorDetails(t *testing.T) {
 		t.Fatalf("expected DoctorError from failed Upload, got %v", uErr)
 	}
 	upStderr, _ := docU.Details["stderr"].(string)
-	if len(upStderr) > 64*1024 || !strings.HasSuffix(upStderr, "TAIL_MARKER") {
-		t.Fatalf("upload stderr not tail-bounded: len=%d", len(upStderr))
+	if len(upStderr) > 64*1024 || !strings.HasPrefix(upStderr, "HEAD_MARKER:") || !strings.HasSuffix(upStderr, ":TAIL_MARKER") || !strings.Contains(upStderr, "[truncated ") {
+		t.Fatalf("upload stderr not head+tail bounded: len=%d", len(upStderr))
 	}
 	if trunc, _ := docU.Details["stderr_details_truncated"].(bool); !trunc {
 		t.Fatalf("expected upload stderr_details_truncated=true")

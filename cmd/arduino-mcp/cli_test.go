@@ -85,6 +85,29 @@ func TestDispatch_HelpVersionAndErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("subcommand --help and -h write usage to stdout and exit 0", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"serve", "--help"},
+			{"serve", "-h"},
+			{"doctor", "--help"},
+			{"doctor", "-h"},
+			{"init", "--help"},
+			{"init", "-h"},
+		} {
+			var stdout, stderr bytes.Buffer
+			code := dispatch(args, &stdout, &stderr, cliDeps{version: "1.2.3"})
+			if code != 0 {
+				t.Fatalf("dispatch(%v) code = %d, want 0 (stderr=%q)", args, code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "Usage:") {
+				t.Errorf("dispatch(%v) stdout missing Usage: %q", args, stdout.String())
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("dispatch(%v) unexpected stderr = %q", args, stderr.String())
+			}
+		}
+	})
+
 	t.Run("serve rejects extra args", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := dispatch([]string{"serve", "bogus"}, &stdout, &stderr, cliDeps{version: "1.2.3"})

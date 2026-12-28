@@ -58,14 +58,39 @@ var disallowedShells = map[string]struct{}{
 	"wsl.exe":        {},
 }
 
+const (
+	blockedUnsafeInstallEnv  = "ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL"
+	updaterNotificationEnv   = "ARDUINO_UPDATER_ENABLE_NOTIFICATION"
+	updaterNotificationValue = "false"
+)
+
+var sharedEnvAllowlist = map[string]struct{}{
+	"ARDUINO_CONFIG_FILE":                           {},
+	"ARDUINO_DIRECTORIES_DATA":                      {},
+	"ARDUINO_DIRECTORIES_DOWNLOADS":                 {},
+	"ARDUINO_DIRECTORIES_USER":                      {},
+	"ARDUINO_DIRECTORIES_BUILTIN_LIBRARIES":         {},
+	"ARDUINO_BUILD_CACHE_PATH":                      {},
+	"ARDUINO_BUILD_CACHE_COMPILATIONS_BEFORE_PURGE": {},
+	"ARDUINO_BUILD_CACHE_TTL":                       {},
+	"ARDUINO_NETWORK_PROXY":                         {},
+	"ARDUINO_NETWORK_CONNECTION_TIMEOUT":            {},
+	"ARDUINO_LOCALE":                                {},
+	"HTTP_PROXY":                                    {},
+	"HTTPS_PROXY":                                   {},
+	"NO_PROXY":                                      {},
+}
+
 var windowsEnvAllowlist = map[string]struct{}{
 	"PATH":                   {},
 	"SYSTEMROOT":             {},
+	"SYSTEMDRIVE":            {},
 	"WINDIR":                 {},
 	"TEMP":                   {},
 	"TMP":                    {},
 	"LOCALAPPDATA":           {},
 	"APPDATA":                {},
+	"PROGRAMDATA":            {},
 	"USERPROFILE":            {},
 	"HOMEDRIVE":              {},
 	"HOMEPATH":               {},
@@ -86,6 +111,9 @@ var unixEnvAllowlist = map[string]struct{}{
 	"XDG_CACHE_HOME":  {},
 	"XDG_CONFIG_HOME": {},
 	"XDG_DATA_HOME":   {},
+	"http_proxy":      {},
+	"https_proxy":     {},
+	"no_proxy":        {},
 }
 
 // CommandSpec describes a direct, non-shell subprocess execution.
@@ -371,6 +399,8 @@ func buildSafeEnv(inherited []string, overrides map[string]string, goos string) 
 		return k
 	}
 
+	var candidateComSpec entry
+	hasComSpec := false
 	for _, kv := range inherited {
 		idx := strings.IndexByte(kv, '=')
 		if idx <= 0 {
@@ -378,10 +408,33 @@ func buildSafeEnv(inherited []string, overrides map[string]string, goos string) 
 		}
 		k := kv[:idx]
 		v := kv[idx+1:]
+		if strings.EqualFold(k, blockedUnsafeInstallEnv) {
+			continue
+		}
 		nk := normKey(k)
+		if isWin && nk == "COMSPEC" {
+			candidateComSpec = entry{key: k, val: v}
+			hasComSpec = true
+			continue
+		}
+		if _, ok := sharedEnvAllowlist[nk]; ok {
+			merged[nk] = entry{key: k, val: v}
+			continue
+		}
 		if _, ok := allowlist[nk]; ok {
 			merged[nk] = entry{key: k, val: v}
 		}
+	}
+
+	if isWin && hasComSpec {
+		if isValidWindowsComSpec(candidateComSpec.val, merged["SYSTEMROOT"].val, merged["WINDIR"].val) {
+			merged["COMSPEC"] = candidateComSpec
+		}
+	}
+
+	merged[normKey(updaterNotificationEnv)] = entry{
+		key: updaterNotificationEnv,
+		val: updaterNotificationValue,
 	}
 
 	for k, v := range overrides {
@@ -401,6 +454,58 @@ func buildSafeEnv(inherited []string, overrides map[string]string, goos string) 
 		result = append(result, e.key+"="+e.val)
 	}
 	return result, nil
+}
+
+func isValidWindowsComSpec(comspec, systemRoot, winDir string) bool {
+	cleanCS, ok := cleanWindowsLocalPath(comspec)
+	if !ok {
+		return false
+	}
+	for _, base := range []string{systemRoot, winDir} {
+		cleanBase, baseOK := cleanWindowsLocalPath(base)
+		if !baseOK {
+			continue
+		}
+		want := strings.TrimSuffix(cleanBase, `\`) + `\system32\cmd.exe`
+		if cleanCS == want {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanWindowsLocalPath normalizes a Windows local drive path (e.g., C:\Windows)
+// without relying on host OS filepath rules. It rejects UNC paths, relative paths,
+// control characters, and any ".." segment.
+func cleanWindowsLocalPath(raw string) (string, bool) {
+	if len(raw) < 3 || hasControlChar(raw) {
+		return "", false
+	}
+	if strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, `//`) {
+		return "", false
+	}
+	p := strings.ReplaceAll(raw, "/", `\`)
+	drive := p[0]
+	isDrive := (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
+	if !isDrive || p[1] != ':' || p[2] != '\\' {
+		return "", false
+	}
+	rest := p[3:]
+	var segs []string
+	for _, seg := range strings.Split(rest, `\`) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return "", false
+		}
+		segs = append(segs, seg)
+	}
+	prefix := strings.ToLower(p[:3])
+	if len(segs) == 0 {
+		return prefix, true
+	}
+	return prefix + strings.ToLower(strings.Join(segs, `\`)), true
 }
 
 func binaryBaseName(p string) string {
