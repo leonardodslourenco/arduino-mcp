@@ -4,7 +4,7 @@
 
 # Arduino MCP Plugin
 
-Antigravity plugin bundling the `arduino-mcp` stdio MCP server (`v1.2.0`), operational skills, and safety rules.
+Antigravity plugin bundling the `arduino-mcp` stdio MCP server (`v1.3.0`), operational skills, and safety rules.
 
 See the main [repository README](../../README.md) for architecture, workflows, security guarantees, and full technical reference.
 
@@ -69,14 +69,25 @@ agy plugin validate --strict ./plugins/arduino-mcp
 - **Rules:** [`rules/AGENTS.md`](rules/AGENTS.md) — non-destructive serial, upload coordination, and ELF freshness rules.
 - **Skills (`skills/`):** `arduino-triage`, `esp-crash-decode`, `serial-port-recovery`.
 
-### MCP Tools (12)
+### MCP Tools (19)
 
 | Area | Tools |
 | :--- | :--- |
-| **Diagnostics & Discovery** | `doctor_environment_check`, `board_list`, `memory_report` |
+| **Diagnostics & Discovery** | `doctor_environment_check`, `board_list`, `board_listall`, `board_details`, `memory_report` |
+| **Cores & Libraries** | `core_list`, `core_install`, `lib_list`, `lib_search`, `lib_install` |
 | **Build & Upload** | `sketch_compile`, `sketch_upload` |
 | **Serial Monitor** | `serial_monitor_start`, `serial_monitor_read`, `serial_monitor_write`, `serial_monitor_reset`, `serial_monitor_stop` |
 | **Triage & Crashes** | `serial_diagnose`, `crash_decode` |
+
+### Security & Prompt-Injection Framing
+
+- **Dual-channel untrusted output framing:** Outputs originating from external sources (`serial_monitor_read`, `serial_diagnose`, `sketch_compile`, `sketch_upload`, `crash_decode`, `lib_search`) are wrapped with per-call random nonce delimiters and stripped of Unicode BiDi control characters so embedded text is treated strictly as data.
+- **Guarded package management:** `core_install` and `lib_install` disallow `--additional-urls`, `--git-url`, and `--zip-path`, validate strict `packager:arch[@version]` / `Name[@version]` specs, serialize installs behind an internal package lock, and force `ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL=false`.
+
+### Verification Tests
+
+- **Offline unit suite (default):** `go test -count=1 ./...`
+- **Real `arduino-cli` integration suite:** `go test -tags=integration -v -count=1 ./internal/arduino ./internal/service` *(requires `arduino-cli` on `PATH`; AVR/ESP32 subtests auto-skip when their respective cores are not installed locally).*
 
 ---
 
