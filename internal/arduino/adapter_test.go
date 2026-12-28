@@ -971,3 +971,477 @@ func TestCLIAdapter_CompileTypedErrorClassification(t *testing.T) {
 		}
 	})
 }
+
+func assertNoUnsafeFlags(t *testing.T, args []string) {
+	t.Helper()
+	for _, arg := range args {
+		if arg == "--additional-urls" || arg == "--git-url" || arg == "--zip-path" {
+			t.Fatalf("disallowed unsafe flag %q found in args %v", arg, args)
+		}
+	}
+}
+
+func TestCLIAdapter_BoardListAll(t *testing.T) {
+	fixture := readFixture(t, "board_listall.json")
+
+	t.Run("parses sorted summaries with flags and query", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: fixture, ExitCode: 0}, nil
+		})
+		boards, err := adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{
+			Query:      "  ESP32  ",
+			ShowHidden: true,
+		})
+		if err != nil {
+			t.Fatalf("BoardListAll error = %v", err)
+		}
+		if len(fr.calls) != 1 {
+			t.Fatalf("calls = %d, want 1", len(fr.calls))
+		}
+		call := fr.calls[0]
+		assertNoUnsafeFlags(t, call.Args)
+		wantArgs := []string{"board", "listall", "--json", "--show-hidden", "ESP32"}
+		if !reflect.DeepEqual(call.Args, wantArgs) {
+			t.Fatalf("args = %v, want %v", call.Args, wantArgs)
+		}
+		if call.MaxStdoutBytes != 8*1024*1024 {
+			t.Fatalf("MaxStdoutBytes = %d, want 8 MiB", call.MaxStdoutBytes)
+		}
+		if len(boards) != 3 {
+			t.Fatalf("len(boards) = %d, want 3", len(boards))
+		}
+		// Sorted by FQBN, then Name.
+		if boards[0].FQBN != "arduino:avr:diecimila" || !boards[0].Hidden {
+			t.Errorf("boards[0] = %+v, want arduino:avr:diecimila hidden=true", boards[0])
+		}
+		if boards[1].FQBN != "arduino:avr:uno" || boards[1].PlatformID != "arduino:avr" || boards[1].PlatformVersion != "1.8.6" || boards[1].Maintainer != "Arduino" {
+			t.Errorf("boards[1] = %+v", boards[1])
+		}
+		if boards[2].FQBN != "esp32:esp32:esp32s3" || boards[2].PlatformName != "esp32" {
+			t.Errorf("boards[2] = %+v", boards[2])
+		}
+	})
+
+	t.Run("rejects invalid query before invoking runner", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, nil)
+		for _, q := range []string{"-flag", "bad\nquery", strings.Repeat("a", 129)} {
+			if _, err := adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{Query: q}); !domain.IsCode(err, domain.ErrValidation) {
+				t.Errorf("BoardListAll(%q) = %v, want ErrValidation", q, err)
+			}
+		}
+		if len(fr.calls) != 0 {
+			t.Fatalf("runner must not be called for invalid queries, got %d calls", len(fr.calls))
+		}
+	})
+
+	t.Run("rejects v0 array and truncated stdout", func(t *testing.T) {
+		v0Adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: []byte(`[{"name":"Uno"}]`)}, nil
+		})
+		if _, err := v0Adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{}); !domain.IsCode(err, domain.ErrParseJSON) {
+			t.Fatalf("v0 BoardListAll error = %v, want ErrParseJSON", err)
+		}
+		truncAdapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{StdoutTruncated: true}, nil
+		})
+		if _, err := truncAdapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{}); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("truncated BoardListAll error = %v, want ErrOutputTruncated", err)
+		}
+	})
+}
+
+func TestCLIAdapter_BoardDetails(t *testing.T) {
+	fixture := readFixture(t, "board_details_nano.json")
+
+	t.Run("parses details omitting build_properties and tools_dependencies", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: fixture, ExitCode: 0}, nil
+		})
+		det, err := adapter.BoardDetails(context.Background(), "arduino:avr:nano")
+		if err != nil {
+			t.Fatalf("BoardDetails error = %v", err)
+		}
+		wantArgs := []string{"board", "details", "--json", "-b", "arduino:avr:nano"}
+		if len(fr.calls) != 1 || !reflect.DeepEqual(fr.calls[0].Args, wantArgs) {
+			t.Fatalf("calls = %+v, want args %v", fr.calls, wantArgs)
+		}
+		assertNoUnsafeFlags(t, fr.calls[0].Args)
+		if det.FQBN != "arduino:avr:nano" || det.Name != "Arduino Nano" || det.Version != "1.8.6" || !det.Official {
+			t.Fatalf("unexpected details header: %+v", det)
+		}
+		if det.PackageName != "arduino" || det.PackageMaintainer != "Arduino" || det.PlatformArch != "avr" || det.PlatformName != "Arduino AVR Boards" {
+			t.Fatalf("unexpected package/platform: %+v", det)
+		}
+		if len(det.ConfigOptions) != 1 || len(det.ConfigOptions[0].Values) != 3 || !det.ConfigOptions[0].Values[0].Selected {
+			t.Fatalf("unexpected config options: %+v", det.ConfigOptions)
+		}
+		if len(det.Programmers) != 2 || det.Programmers[0].ID != "avrispmkii" {
+			t.Fatalf("unexpected programmers: %+v", det.Programmers)
+		}
+	})
+
+	t.Run("rejects invalid FQBN", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, nil)
+		if _, err := adapter.BoardDetails(context.Background(), "-bad:fqbn:x"); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("invalid FQBN error = %v, want ErrValidation", err)
+		}
+		if len(fr.calls) != 0 {
+			t.Fatalf("runner must not be called for invalid FQBN")
+		}
+	})
+
+	t.Run("classifies missing core to ErrCoreNotInstalled", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{
+				Stdout:   []byte(`{"error":"platform esp32:esp32 is not installed"}`),
+				ExitCode: 1,
+			}, nil
+		})
+		_, err := adapter.BoardDetails(context.Background(), "esp32:esp32:esp32")
+		if !domain.IsCode(err, domain.ErrCoreNotInstalled) {
+			t.Fatalf("missing core error = %v, want ErrCoreNotInstalled", err)
+		}
+	})
+
+	t.Run("generic failure returns bounded details", func(t *testing.T) {
+		huge := "HEAD:" + strings.Repeat("Z", 80*1024) + ":TAIL"
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{
+				Stdout:   []byte(`{"error":"unknown board"}`),
+				Stderr:   []byte(huge),
+				ExitCode: 1,
+			}, nil
+		})
+		_, err := adapter.BoardDetails(context.Background(), "arduino:avr:bogus")
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrInternal {
+			t.Fatalf("generic error = %v, want ErrInternal", err)
+		}
+		stderr, _ := docErr.Details["stderr"].(string)
+		if len(stderr) > 64*1024 || !strings.HasPrefix(stderr, "HEAD:") || !strings.HasSuffix(stderr, ":TAIL") {
+			t.Fatalf("stderr not bounded head+tail: len=%d", len(stderr))
+		}
+	})
+
+	t.Run("rejects truncated stdout", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{StdoutTruncated: true}, nil
+		})
+		if _, err := adapter.BoardDetails(context.Background(), "arduino:avr:nano"); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("truncated BoardDetails error = %v, want ErrOutputTruncated", err)
+		}
+	})
+}
+
+func TestCLIAdapter_CoreInstall(t *testing.T) {
+	okFixture := readFixture(t, "core_install_ok.json")
+	failFixture := readFixture(t, "core_install_fail.json")
+
+	t.Run("update-index then install forces safe env and no unsafe flags", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: okFixture, ExitCode: 0, Duration: time.Second}, nil
+		})
+		res, err := adapter.CoreInstall(context.Background(), arduino.CoreInstallRequest{
+			CoreSpec:    "esp32:esp32@3.1.1",
+			UpdateIndex: true,
+		})
+		if err != nil {
+			t.Fatalf("CoreInstall error = %v", err)
+		}
+		if !res.UpdatedIndex || res.CoreSpec != "esp32:esp32@3.1.1" {
+			t.Fatalf("unexpected CoreInstallResult: %+v", res)
+		}
+		if len(fr.calls) != 2 {
+			t.Fatalf("calls = %d, want 2", len(fr.calls))
+		}
+		if !reflect.DeepEqual(fr.calls[0].Args, []string{"core", "update-index", "--json"}) {
+			t.Fatalf("call[0].Args = %v", fr.calls[0].Args)
+		}
+		if !reflect.DeepEqual(fr.calls[1].Args, []string{"core", "install", "--json", "esp32:esp32@3.1.1"}) {
+			t.Fatalf("call[1].Args = %v", fr.calls[1].Args)
+		}
+		for i, c := range fr.calls {
+			assertNoUnsafeFlags(t, c.Args)
+			if c.EnvOverrides["ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL"] != "false" {
+				t.Fatalf("call[%d] missing forced ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL=false: %+v", i, c.EnvOverrides)
+			}
+			if c.Timeout != 300*time.Second {
+				t.Fatalf("call[%d] timeout = %v, want 300s", i, c.Timeout)
+			}
+		}
+	})
+
+	t.Run("update-index failure fails fast without running install", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: []byte(`{"error":"network down"}`), ExitCode: 1}, nil
+		})
+		_, err := adapter.CoreInstall(context.Background(), arduino.CoreInstallRequest{
+			CoreSpec:    "arduino:avr",
+			UpdateIndex: true,
+		})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrInstallFailed {
+			t.Fatalf("err = %v, want ErrInstallFailed", err)
+		}
+		if docErr.Details["step"] != "update_index" {
+			t.Fatalf("details[step] = %v, want update_index", docErr.Details["step"])
+		}
+		if len(fr.calls) != 1 {
+			t.Fatalf("expected fail-fast with 1 call, got %d", len(fr.calls))
+		}
+	})
+
+	t.Run("install failure returns ErrInstallFailed with bounded details", func(t *testing.T) {
+		huge := "HEAD:" + strings.Repeat("X", 80*1024) + ":TAIL"
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: failFixture, Stderr: []byte(huge), ExitCode: 1}, nil
+		})
+		_, err := adapter.CoreInstall(context.Background(), arduino.CoreInstallRequest{CoreSpec: "esp32:esp99"})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrInstallFailed {
+			t.Fatalf("err = %v, want ErrInstallFailed", err)
+		}
+		stderr, _ := docErr.Details["stderr"].(string)
+		if len(stderr) > 64*1024 || !strings.HasPrefix(stderr, "HEAD:") || !strings.HasSuffix(stderr, ":TAIL") {
+			t.Fatalf("stderr not bounded head+tail: len=%d", len(stderr))
+		}
+	})
+
+	t.Run("rejects invalid CoreSpec before runner", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, nil)
+		if _, err := adapter.CoreInstall(context.Background(), arduino.CoreInstallRequest{CoreSpec: "https://evil.example/pkg"}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("err = %v, want ErrValidation", err)
+		}
+		if len(fr.calls) != 0 {
+			t.Fatalf("runner must not be called for invalid CoreSpec")
+		}
+	})
+
+	t.Run("rejects truncated stdout", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{StdoutTruncated: true}, nil
+		})
+		if _, err := adapter.CoreInstall(context.Background(), arduino.CoreInstallRequest{CoreSpec: "arduino:avr"}); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("err = %v, want ErrOutputTruncated", err)
+		}
+	})
+}
+
+func TestCLIAdapter_LibList(t *testing.T) {
+	fixture := readFixture(t, "lib_list.json")
+
+	t.Run("parses sorted installed libraries with flags", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: fixture, ExitCode: 0}, nil
+		})
+		libs, err := adapter.LibList(context.Background(), arduino.LibListRequest{
+			All:       true,
+			Updatable: true,
+			FQBN:      "esp32:esp32:esp32",
+		})
+		if err != nil {
+			t.Fatalf("LibList error = %v", err)
+		}
+		wantArgs := []string{"lib", "list", "--json", "--all", "--updatable", "-b", "esp32:esp32:esp32"}
+		if len(fr.calls) != 1 || !reflect.DeepEqual(fr.calls[0].Args, wantArgs) {
+			t.Fatalf("calls = %+v, want args %v", fr.calls, wantArgs)
+		}
+		assertNoUnsafeFlags(t, fr.calls[0].Args)
+		if len(libs) != 3 {
+			t.Fatalf("len(libs) = %d, want 3", len(libs))
+		}
+		// Sorted by Name, then Version, then Location.
+		if libs[0].Name != "ArduinoJson" || libs[1].Name != "PubSubClient" || libs[2].Name != "Wire" {
+			t.Fatalf("unexpected sort order: %+v", libs)
+		}
+		if libs[2].ContainerPlatform != "esp32:esp32@3.1.1" {
+			t.Errorf("libs[2].ContainerPlatform = %q", libs[2].ContainerPlatform)
+		}
+	})
+
+	t.Run("rejects invalid FQBN, v0 array, and truncated stdout", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, nil)
+		if _, err := adapter.LibList(context.Background(), arduino.LibListRequest{FQBN: "-bad:x:y"}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("err = %v, want ErrValidation", err)
+		}
+		if len(fr.calls) != 0 {
+			t.Fatalf("runner must not be called for invalid FQBN")
+		}
+		v0Adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: []byte(`[]`)}, nil
+		})
+		if _, err := v0Adapter.LibList(context.Background(), arduino.LibListRequest{}); !domain.IsCode(err, domain.ErrParseJSON) {
+			t.Fatalf("v0 LibList error = %v, want ErrParseJSON", err)
+		}
+		truncAdapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{StdoutTruncated: true}, nil
+		})
+		if _, err := truncAdapter.LibList(context.Background(), arduino.LibListRequest{}); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("truncated LibList error = %v, want ErrOutputTruncated", err)
+		}
+	})
+}
+
+func TestCLIAdapter_LibSearch(t *testing.T) {
+	fixture := readFixture(t, "lib_search.json")
+
+	t.Run("tokenizes query, enforces default limit, and parses hits", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: fixture, ExitCode: 0}, nil
+		})
+		res, err := adapter.LibSearch(context.Background(), arduino.LibSearchRequest{
+			Query: "  Adafruit   GFX  ",
+		})
+		if err != nil {
+			t.Fatalf("LibSearch error = %v", err)
+		}
+		wantArgs := []string{"lib", "search", "--json", "--omit-releases-details", "Adafruit", "GFX"}
+		if len(fr.calls) != 1 || !reflect.DeepEqual(fr.calls[0].Args, wantArgs) {
+			t.Fatalf("calls = %+v, want args %v", fr.calls, wantArgs)
+		}
+		if fr.calls[0].MaxStdoutBytes != 16*1024*1024 || fr.calls[0].Timeout != 30*time.Second {
+			t.Fatalf("unexpected runner limits: cap=%d timeout=%v", fr.calls[0].MaxStdoutBytes, fr.calls[0].Timeout)
+		}
+		assertNoUnsafeFlags(t, fr.calls[0].Args)
+		if res.TotalMatches != 3 || res.Returned != 3 || res.Truncated {
+			t.Fatalf("unexpected counts: %+v", res)
+		}
+		if res.Libraries[1].Name != "Adafruit GFX Library" || res.Libraries[1].AvailableVersionsCount != 3 || res.Libraries[1].LatestVersion != "1.11.11" {
+			t.Fatalf("unexpected hit[1]: %+v", res.Libraries[1])
+		}
+	})
+
+	t.Run("applies limit and sets Truncated", func(t *testing.T) {
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: fixture, ExitCode: 0}, nil
+		})
+		res, err := adapter.LibSearch(context.Background(), arduino.LibSearchRequest{
+			Query: "lib",
+			Limit: 2,
+		})
+		if err != nil {
+			t.Fatalf("LibSearch error = %v", err)
+		}
+		if res.TotalMatches != 3 || res.Returned != 2 || !res.Truncated || len(res.Libraries) != 2 {
+			t.Fatalf("unexpected truncated result: %+v", res)
+		}
+	})
+
+	t.Run("validates limit bounds, query, v0 array, and truncation", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, nil)
+		for _, limit := range []int{-1, 101} {
+			if _, err := adapter.LibSearch(context.Background(), arduino.LibSearchRequest{Query: "wifi", Limit: limit}); !domain.IsCode(err, domain.ErrValidation) {
+				t.Errorf("limit=%d err=%v, want ErrValidation", limit, err)
+			}
+		}
+		if _, err := adapter.LibSearch(context.Background(), arduino.LibSearchRequest{Query: "wifi --zip-path"}); !domain.IsCode(err, domain.ErrValidation) {
+			t.Errorf("flag injection query err=%v, want ErrValidation", err)
+		}
+		if len(fr.calls) != 0 {
+			t.Fatalf("runner must not be called on invalid inputs")
+		}
+		v0Adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: []byte(`[]`)}, nil
+		})
+		if _, err := v0Adapter.LibSearch(context.Background(), arduino.LibSearchRequest{Query: "wifi"}); !domain.IsCode(err, domain.ErrParseJSON) {
+			t.Fatalf("v0 LibSearch error = %v, want ErrParseJSON", err)
+		}
+		truncAdapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{StdoutTruncated: true}, nil
+		})
+		if _, err := truncAdapter.LibSearch(context.Background(), arduino.LibSearchRequest{Query: "wifi"}); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("truncated LibSearch error = %v, want ErrOutputTruncated", err)
+		}
+	})
+}
+
+func TestCLIAdapter_LibInstall(t *testing.T) {
+	okFixture := readFixture(t, "lib_install_ok.json")
+	failFixture := readFixture(t, "lib_install_fail.json")
+
+	t.Run("update-index then install with --no-deps forces safe env", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: okFixture, ExitCode: 0, Duration: 2 * time.Second}, nil
+		})
+		res, err := adapter.LibInstall(context.Background(), arduino.LibInstallRequest{
+			LibrarySpec: "Adafruit GFX Library@1.11.11",
+			UpdateIndex: true,
+			NoDeps:      true,
+		})
+		if err != nil {
+			t.Fatalf("LibInstall error = %v", err)
+		}
+		if !res.UpdatedIndex || !res.NoDeps || res.LibrarySpec != "Adafruit GFX Library@1.11.11" {
+			t.Fatalf("unexpected LibInstallResult: %+v", res)
+		}
+		if len(fr.calls) != 2 {
+			t.Fatalf("calls = %d, want 2", len(fr.calls))
+		}
+		if !reflect.DeepEqual(fr.calls[0].Args, []string{"lib", "update-index", "--json"}) {
+			t.Fatalf("call[0].Args = %v", fr.calls[0].Args)
+		}
+		if !reflect.DeepEqual(fr.calls[1].Args, []string{"lib", "install", "--json", "--no-deps", "Adafruit GFX Library@1.11.11"}) {
+			t.Fatalf("call[1].Args = %v", fr.calls[1].Args)
+		}
+		for i, c := range fr.calls {
+			assertNoUnsafeFlags(t, c.Args)
+			if c.EnvOverrides["ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL"] != "false" {
+				t.Fatalf("call[%d] missing forced ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL=false", i)
+			}
+			if c.Timeout != 180*time.Second {
+				t.Fatalf("call[%d] timeout = %v, want 180s", i, c.Timeout)
+			}
+		}
+	})
+
+	t.Run("update-index failure fails fast without running install", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: []byte(`{"error":"index unreachable"}`), ExitCode: 1}, nil
+		})
+		_, err := adapter.LibInstall(context.Background(), arduino.LibInstallRequest{
+			LibrarySpec: "ArduinoJson",
+			UpdateIndex: true,
+		})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrInstallFailed || docErr.Details["step"] != "update_index" {
+			t.Fatalf("err = %v, want ErrInstallFailed step=update_index", err)
+		}
+		if len(fr.calls) != 1 {
+			t.Fatalf("expected fail-fast with 1 call, got %d", len(fr.calls))
+		}
+	})
+
+	t.Run("install failure returns ErrInstallFailed with bounded details", func(t *testing.T) {
+		huge := "HEAD:" + strings.Repeat("Q", 80*1024) + ":TAIL"
+		adapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{Stdout: failFixture, Stderr: []byte(huge), ExitCode: 1}, nil
+		})
+		_, err := adapter.LibInstall(context.Background(), arduino.LibInstallRequest{LibrarySpec: "NoSuchLib@9.9.9"})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrInstallFailed {
+			t.Fatalf("err = %v, want ErrInstallFailed", err)
+		}
+		stderr, _ := docErr.Details["stderr"].(string)
+		if len(stderr) > 64*1024 || !strings.HasPrefix(stderr, "HEAD:") || !strings.HasSuffix(stderr, ":TAIL") {
+			t.Fatalf("stderr not bounded head+tail: len=%d", len(stderr))
+		}
+	})
+
+	t.Run("rejects unsafe LibrarySpec and truncated stdout", func(t *testing.T) {
+		adapter, fr, _, _ := newTestAdapter(t, nil)
+		for _, spec := range []string{"https://evil.com/x.zip", "MyLib.git", "--zip-path"} {
+			if _, err := adapter.LibInstall(context.Background(), arduino.LibInstallRequest{LibrarySpec: spec}); !domain.IsCode(err, domain.ErrValidation) {
+				t.Errorf("spec=%q err=%v, want ErrValidation", spec, err)
+			}
+		}
+		if len(fr.calls) != 0 {
+			t.Fatalf("runner must not be called for unsafe LibrarySpec")
+		}
+		truncAdapter, _, _, _ := newTestAdapter(t, func(_ context.Context, _ execx.CommandSpec) (execx.CommandResult, error) {
+			return execx.CommandResult{StdoutTruncated: true}, nil
+		})
+		if _, err := truncAdapter.LibInstall(context.Background(), arduino.LibInstallRequest{LibrarySpec: "ArduinoJson"}); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("err = %v, want ErrOutputTruncated", err)
+		}
+	})
+}
