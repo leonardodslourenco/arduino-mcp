@@ -259,6 +259,53 @@ func TestResolveFQBN_PrecedenceAndValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("board_list preferred port trims surrounding whitespace", func(t *testing.T) {
+		h := newTestHarness(t)
+		p1, p2 := validPortPair()
+		h.cli.boardListFn = func(context.Context) ([]arduino.DetectedPort, error) {
+			return []arduino.DetectedPort{
+				{Address: p1, MatchingBoards: []arduino.MatchingBoard{{FQBN: "esp32:esp32:esp32"}}},
+				{Address: p2, MatchingBoards: []arduino.MatchingBoard{{FQBN: "arduino:avr:uno"}}},
+			}, nil
+		}
+
+		got, err := h.svc.resolveFQBN(context.Background(), "", h.sketchDir, "", "  "+p2+"  ")
+		if err != nil {
+			t.Fatalf("resolveFQBN error = %v", err)
+		}
+		if got != "arduino:avr:uno" {
+			t.Fatalf("got %q, want arduino:avr:uno", got)
+		}
+	})
+
+	t.Run("SketchUpload reuses BoardList snapshot between resolvePort and resolveFQBN", func(t *testing.T) {
+		h := newTestHarness(t)
+		p := validPort()
+		var calls atomic.Int32
+		h.cli.boardListFn = func(context.Context) ([]arduino.DetectedPort, error) {
+			calls.Add(1)
+			return []arduino.DetectedPort{
+				{Address: p, MatchingBoards: []arduino.MatchingBoard{{FQBN: "esp32:esp32:esp32s3"}}},
+			}, nil
+		}
+		h.cli.uploadFn = func(_ context.Context, req arduino.UploadRequest) (*arduino.UploadResult, error) {
+			return &arduino.UploadResult{Success: true, Port: req.Port, FQBN: req.FQBN}, nil
+		}
+
+		out, err := h.svc.SketchUpload(context.Background(), UploadInput{
+			SketchPath: h.sketchDir,
+		})
+		if err != nil {
+			t.Fatalf("SketchUpload error = %v", err)
+		}
+		if !strings.EqualFold(out.Port, p) || out.FQBN != "esp32:esp32:esp32s3" {
+			t.Fatalf("unexpected upload output: %+v", out)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("BoardList called %d times during SketchUpload, want 1", got)
+		}
+	})
+
 	t.Run("board_list preferred port narrows candidates", func(t *testing.T) {
 		h := newTestHarness(t)
 		p1, p2 := validPortPair()

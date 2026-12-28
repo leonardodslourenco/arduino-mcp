@@ -1120,7 +1120,7 @@ func readManifest(buildAbs string) (*BuildManifest, bool, error) {
 		)
 	}
 
-	f, err := openRootRegularNoFollow(root, ManifestFilename)
+	f, err := fsguard.OpenRootRegularNoFollow(root, ManifestFilename)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil

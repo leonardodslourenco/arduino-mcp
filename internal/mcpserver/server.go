@@ -75,6 +75,7 @@ func New(svc Service, opts Options) (*Server, error) {
 		Title:   serverTitle,
 		Version: version,
 	}, &mcp.ServerOptions{
+		Instructions: serverInstructions,
 		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
 			if req != nil {
 				syncer.trigger(req.Session)
@@ -99,73 +100,73 @@ func New(svc Service, opts Options) (*Server, error) {
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.DoctorEnvironmentCheck)
+	}, false, svc.DoctorEnvironmentCheck)
 	registerTool(s, "board_list", "List connected boards/ports enriched with active serial monitor ownership state.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.BoardList)
+	}, false, svc.BoardList)
 	registerTool(s, "sketch_compile", "Compile an Arduino sketch within the workspace, record its build manifest, and persist Flash/RAM usage.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.SketchCompile)
+	}, true, svc.SketchCompile)
 	registerTool(s, "sketch_upload", "Upload firmware to a serial port with exclusive ownership coordination and optional post-upload monitor resume.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(true),
 		IdempotentHint:  false,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.SketchUpload)
+	}, true, svc.SketchUpload)
 	registerTool(s, "serial_monitor_start", "Start exclusive background serial monitoring on a port using a bounded ring buffer.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  false,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.SerialMonitorStart)
+	}, false, svc.SerialMonitorStart)
 	registerTool(s, "serial_monitor_read", "Read buffered serial monitor entries with monotonic cursor metadata, optional long-poll wait_ms, and until_pattern regex matching.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.SerialMonitorRead)
+	}, true, svc.SerialMonitorRead)
 	registerTool(s, "serial_monitor_write", "Write data with configurable line ending (lf, crlf, cr, none) to an actively monitored serial port.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  false,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.SerialMonitorWrite)
+	}, false, svc.SerialMonitorWrite)
 	registerTool(s, "serial_monitor_reset", "Pulse DTR/RTS modem control lines (esp32, dtr, rts) to reset a board connected to an actively monitored serial port.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(true),
 		IdempotentHint:  false,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.SerialMonitorReset)
+	}, false, svc.SerialMonitorReset)
 	registerTool(s, "serial_monitor_stop", "Idempotently stop serial monitoring on a port and release its OS handle.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.SerialMonitorStop)
+	}, false, svc.SerialMonitorStop)
 	registerTool(s, "serial_diagnose", "Run boot-loop, wrong-baud, serial-silence, and crash-marker heuristics on a monitored port.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.SerialDiagnose)
+	}, true, svc.SerialDiagnose)
 	registerTool(s, "crash_decode", "Parse and symbolicate ESP32/ESP8266 crash dumps from raw text or a monitored port buffer with ELF freshness checks.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.CrashDecode)
+	}, true, svc.CrashDecode)
 	registerTool(s, "memory_report", "Return Flash/RAM usage, threshold status, and build-to-build deltas (cached or compiled on demand).", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, svc.MemoryReport)
+	}, false, svc.MemoryReport)
 
 	return s, nil
 }
@@ -205,6 +206,7 @@ func registerTool[In any, Out any](
 	name string,
 	description string,
 	annotations *mcp.ToolAnnotations,
+	untrusted bool,
 	fn func(context.Context, In) (Out, error),
 ) {
 	mcp.AddTool(s.mcp, &mcp.Tool{
@@ -219,7 +221,7 @@ func registerTool[In any, Out any](
 					"panic", r,
 					"stack", string(debug.Stack()),
 				)
-				callRes = s.toolErrorResult(name, fmt.Errorf("panic recovered: %v", r))
+				callRes = s.toolErrorResult(name, untrusted, fmt.Errorf("panic recovered: %v", r))
 				callOut = nil
 				callErr = nil
 			}
@@ -231,16 +233,23 @@ func registerTool[In any, Out any](
 		s.roots.ensureSynced(ctx, sess)
 		out, err := fn(ctx, input)
 		if err != nil {
-			return s.toolErrorResult(name, err), nil, nil
+			return s.toolErrorResult(name, untrusted, err), nil, nil
+		}
+		if untrusted {
+			res, framedOut, frameErr := frameUntrustedOutput(name, out)
+			if frameErr != nil {
+				return s.toolErrorResult(name, untrusted, frameErr), nil, nil
+			}
+			return res, framedOut, nil
 		}
 		return nil, out, nil
 	})
 }
 
-func (s *Server) toolErrorResult(toolName string, err error) *mcp.CallToolResult {
+func (s *Server) toolErrorResult(toolName string, untrusted bool, err error) *mcp.CallToolResult {
 	var docErr *domain.DoctorError
 	if extracted, ok := domain.AsDoctorError(err); ok {
-		docErr = extracted
+		docErr = cloneSanitizedDoctorError(extracted, untrusted)
 	} else {
 		s.logger.Error("unexpected tool error", "tool", toolName, "error", err)
 		docErr = domain.NewError(
@@ -257,7 +266,7 @@ func (s *Server) toolErrorResult(toolName string, err error) *mcp.CallToolResult
 	return &mcp.CallToolResult{
 		IsError: true,
 		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(payload)},
+			&mcp.TextContent{Text: stripBiDiRunes(string(payload))},
 		},
 	}
 }

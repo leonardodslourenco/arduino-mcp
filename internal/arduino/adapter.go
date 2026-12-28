@@ -952,7 +952,7 @@ func hasGitSegment(p string) bool {
 
 func setBoundedDetails(dst map[string]any, fields map[string]string) map[string]any {
 	for k, v := range fields {
-		bounded, truncated := boundDetailTail(v, maxErrorDetailBytes)
+		bounded, truncated := boundDetailHeadTail(v, maxErrorDetailBytes)
 		dst[k] = bounded
 		if truncated {
 			dst[k+"_details_truncated"] = true
@@ -961,15 +961,68 @@ func setBoundedDetails(dst map[string]any, fields map[string]string) map[string]
 	return dst
 }
 
-func boundDetailTail(s string, maxBytes int) (string, bool) {
+// boundDetailHeadTail bounds s to at most maxBytes while preserving ~60% head
+// (root-cause C++ errors) and ~40% tail (summary lines) separated by an explicit
+// byte-count truncation marker. Both cut points snap to UTF-8 rune boundaries first,
+// then best-effort newline boundaries within 25% of each budget.
+func boundDetailHeadTail(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
 	if len(s) <= maxBytes {
 		return s, false
 	}
-	start := len(s) - maxBytes
-	for start < len(s) && !utf8.RuneStart(s[start]) {
-		start++
+
+	worstMarker := fmt.Sprintf("\n... [truncated %d bytes] ...\n", len(s))
+	avail := maxBytes - len(worstMarker)
+	if avail < 2 {
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end], true
 	}
-	return s[start:], true
+
+	headBudget := (avail * 60) / 100
+	tailBudget := avail - headBudget
+
+	headEnd := headBudget
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	if headEnd > 0 && headEnd < len(s) && s[headEnd] != '\n' && s[headEnd-1] != '\n' {
+		minHead := headEnd - headBudget/4
+		if minHead < 1 {
+			minHead = 1
+		}
+		if nl := strings.LastIndexByte(s[:headEnd], '\n'); nl >= minHead {
+			headEnd = nl
+		}
+	} else if headEnd > 0 && s[headEnd-1] == '\n' {
+		headEnd--
+	}
+
+	tailStart := len(s) - tailBudget
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	if tailStart > 0 && tailStart < len(s) && s[tailStart-1] != '\n' {
+		maxShift := tailBudget / 4
+		limit := tailStart + maxShift
+		if limit > len(s) {
+			limit = len(s)
+		}
+		if nl := strings.IndexByte(s[tailStart:limit], '\n'); nl >= 0 {
+			tailStart = tailStart + nl + 1
+		}
+	}
+
+	omitted := tailStart - headEnd
+	marker := fmt.Sprintf("\n... [truncated %d bytes] ...\n", omitted)
+	return s[:headEnd] + marker + s[tailStart:], true
 }
 
 func firstNonEmpty(values ...string) string {

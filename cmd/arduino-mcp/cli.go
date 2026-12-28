@@ -59,6 +59,7 @@ func isWorkspaceFlagArg(arg string) bool {
 func parseServeArgs(args []string, stderr io.Writer) ([]string, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	var wsFlags stringSliceFlag
 	fs.Var(&wsFlags, "workspace", "workspace root directory (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -132,6 +133,10 @@ func dispatch(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	case "serve":
 		wsFlags, err := parseServeArgs(args[1:], stderr)
 		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				printUsage(stdout)
+				return 0
+			}
 			fmt.Fprintln(stderr, "Run 'arduino-mcp --help' for usage.")
 			return 2
 		}
@@ -154,6 +159,10 @@ func dispatch(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		if isWorkspaceFlagArg(args[0]) {
 			wsFlags, err := parseServeArgs(args, stderr)
 			if err != nil {
+				if errors.Is(err, flag.ErrHelp) {
+					printUsage(stdout)
+					return 0
+				}
 				fmt.Fprintln(stderr, "Run 'arduino-mcp --help' for usage.")
 				return 2
 			}
@@ -223,10 +232,15 @@ Environment variables:
 func runDoctor(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	jsonOut := fs.Bool("json", false, "output structured JSON report")
 	var wsFlags stringSliceFlag
 	fs.Var(&wsFlags, "workspace", "workspace root directory (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage(stdout)
+			return 0
+		}
 		fmt.Fprintln(stderr, "Run 'arduino-mcp --help' for usage.")
 		return 2
 	}
@@ -434,10 +448,15 @@ func formatDoctorText(w io.Writer, rep doctorReport) {
 func runInit(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	client := fs.String("client", "generic", "target MCP client: antigravity, claude, cursor, generic")
 	workspaceFlag := fs.String("workspace", "", "override workspace directory")
 	write := fs.Bool("write", false, "atomically merge into the target client config file")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage(stdout)
+			return 0
+		}
 		fmt.Fprintln(stderr, "Run 'arduino-mcp --help' for usage.")
 		return 2
 	}

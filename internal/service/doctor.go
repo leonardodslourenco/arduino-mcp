@@ -874,11 +874,12 @@ func (s *DoctorService) SketchUpload(ctx context.Context, in UploadInput) (*Uplo
 		}
 	}
 
-	port, err := s.resolvePort(ctx, in.Port)
+	var blCache boardListCache
+	port, err := s.resolvePortWithCache(ctx, in.Port, &blCache)
 	if err != nil {
 		return nil, err
 	}
-	fqbn, err := s.resolveFQBN(ctx, in.FQBN, sketchAbs, manifestBuildDir, port)
+	fqbn, err := s.resolveFQBNWithCache(ctx, in.FQBN, sketchAbs, manifestBuildDir, port, &blCache)
 	if err != nil {
 		return nil, err
 	}
