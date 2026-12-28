@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -96,3 +97,78 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  integration-cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ARDUINO_CLI_VERSION: "1.6.1"
+      INSTALL_ESP32: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Install arduino-cli (pinned v1.6.1 with SHA-256 verification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="arduino-cli_${ARDUINO_CLI_VERSION}_Linux_64bit.tar.gz"
+          checksums="${ARDUINO_CLI_VERSION}-checksums.txt"
+          base_url="https://github.com/arduino/arduino-cli/releases/download/v${ARDUINO_CLI_VERSION}"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "${tmp_dir}/${archive}" "${base_url}/${archive}"
+          curl -fsSL -o "${tmp_dir}/${checksums}" "${base_url}/${checksums}"
+          (
+            cd "$tmp_dir"
+            grep -F "  ${archive}" "${checksums}" | sha256sum -c -
+          )
+          install_dir="${HOME}/.local/bin"
+          mkdir -p "$install_dir"
+          tar -xzf "${tmp_dir}/${archive}" -C "$install_dir" arduino-cli
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "${install_dir}/arduino-cli" version
+
+      - name: Cache Arduino data directory (~/.arduino15)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.arduino15
+          key: arduino15-${{ runner.os }}-cli-${{ env.ARDUINO_CLI_VERSION }}-esp32-${{ env.INSTALL_ESP32 }}
+          restore-keys: |
+            arduino15-${{ runner.os }}-cli-${{ env.ARDUINO_CLI_VERSION }}-
+
+      - name: Install required Arduino cores
+        shell: bash
+        run: |
+          set -euo pipefail
+          installed="$(arduino-cli core list)"
+          need_index=false
+          missing=()
+          if ! grep -q '^arduino:avr[[:space:]]' <<< "$installed"; then
+            missing+=("arduino:avr")
+            need_index=true
+          fi
+          if [ "${INSTALL_ESP32}" = "true" ] && ! grep -q '^esp32:esp32[[:space:]]' <<< "$installed"; then
+            missing+=("esp32:esp32")
+            need_index=true
+          fi
+          if [ "$need_index" = "true" ]; then
+            arduino-cli core update-index
+            for core in "${missing[@]}"; do
+              echo "Installing core: ${core}"
+              arduino-cli core install "${core}"
+            done
+          else
+            echo "All required cores already present in cache."
+          fi
+          arduino-cli core list
+
+      - name: Run real arduino-cli integration tests
+        shell: bash
+        run: go test -tags=integration -v -count=1 -timeout 10m ./internal/arduino ./internal/service
