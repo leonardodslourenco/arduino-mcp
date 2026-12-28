@@ -21,13 +21,18 @@ import (
 )
 
 const (
-	maxCompileTimeoutSeconds = 600
-	maxUploadTimeoutSeconds  = 300
-	maxCrashTimeoutSeconds   = 60
-	maxChipHintLength        = 64
-	defaultSerialReadLimit   = 200
-	maxSerialReadLimit       = 4096
-	defaultMetadataCacheTTL  = 30 * time.Second
+	maxCompileTimeoutSeconds     = 600
+	maxUploadTimeoutSeconds      = 300
+	maxCrashTimeoutSeconds       = 60
+	maxCoreInstallTimeoutSeconds = 600
+	maxLibInstallTimeoutSeconds  = 600
+	maxLibSearchTimeoutSeconds   = 120
+	defaultLibSearchLimit        = 25
+	maxLibSearchLimit            = 100
+	maxChipHintLength            = 64
+	defaultSerialReadLimit       = 200
+	maxSerialReadLimit           = 4096
+	defaultMetadataCacheTTL      = 30 * time.Second
 )
 
 // Deps supplies all injected subsystems to DoctorService.
@@ -63,6 +68,7 @@ type DoctorService struct {
 	memConfig          memreport.Config
 	metaCache          *metadataCache
 	buildLocks         *buildPathLocker
+	pkgLock            chan struct{}
 }
 
 type buildLockEntry struct {
@@ -148,12 +154,13 @@ type cacheEntry[T any] struct {
 }
 
 type metadataCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	clock   domain.Clock
-	version cacheEntry[arduino.VersionInfo]
-	config  cacheEntry[arduino.ConfigDumpResult]
-	cores   cacheEntry[[]arduino.InstalledCore]
+	mu       sync.Mutex
+	ttl      time.Duration
+	clock    domain.Clock
+	version  cacheEntry[arduino.VersionInfo]
+	config   cacheEntry[arduino.ConfigDumpResult]
+	cores    cacheEntry[[]arduino.InstalledCore]
+	coresGen uint64
 }
 
 func cloneCores(in []arduino.InstalledCore) []arduino.InstalledCore {
@@ -218,6 +225,34 @@ func (c *metadataCache) getCores(now time.Time) ([]arduino.InstalledCore, bool) 
 		return nil, false
 	}
 	return cloneCores(c.cores.val), true
+}
+
+func (c *metadataCache) coresGeneration() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.coresGen
+}
+
+func (c *metadataCache) setCoresIfGen(gen uint64, cores []arduino.InstalledCore) {
+	if c.ttl <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.coresGen == gen {
+		c.cores = cacheEntry[[]arduino.InstalledCore]{
+			val:       cloneCores(cores),
+			expiresAt: c.clock.Now().Add(c.ttl),
+			valid:     true,
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *metadataCache) invalidateCores() {
+	c.mu.Lock()
+	c.coresGen++
+	c.cores.valid = false
+	c.mu.Unlock()
 }
 
 func (c *metadataCache) setCores(cores []arduino.InstalledCore) {
@@ -299,7 +334,38 @@ func NewDoctorService(deps Deps) (*DoctorService, error) {
 			clock: clk,
 		},
 		buildLocks: newBuildPathLocker(),
+		pkgLock:    make(chan struct{}, 1),
 	}, nil
+}
+
+func (s *DoctorService) acquirePkgLock(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrInternal,
+			"canceled while waiting for package manager lock",
+			"Retry after the concurrent package operation completes.",
+			err,
+		)
+	}
+	select {
+	case s.pkgLock <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-s.pkgLock
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, domain.WrapError(
+			domain.ErrInternal,
+			"canceled while waiting for package manager lock",
+			"Retry after the concurrent package operation completes.",
+			ctx.Err(),
+		)
+	}
 }
 
 // CloseAll cleanly shuts down all active serial monitoring sessions.
@@ -421,12 +487,16 @@ func (s *DoctorService) DoctorEnvironmentCheck(ctx context.Context, in Environme
 		}()
 	}
 	if !coresHit {
+		var coresGen uint64
+		if s.metaCache != nil {
+			coresGen = s.metaCache.coresGeneration()
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			cores, coresErr = s.cli.CoreList(ctx)
 			if coresErr == nil && s.metaCache != nil && s.metaCache.ttl > 0 {
-				s.metaCache.setCores(cores)
+				s.metaCache.setCoresIfGen(coresGen, cores)
 			}
 		}()
 	}
@@ -581,6 +651,283 @@ func (s *DoctorService) BoardList(ctx context.Context, _ BoardListInput) (*Board
 		})
 	}
 	return &BoardListOutput{Ports: ports}, nil
+}
+
+// BoardListAllInput configures board_listall.
+type BoardListAllInput struct {
+	Query      string `json:"query,omitempty" jsonschema:"Optional filter query to match board names or FQBNs"`
+	ShowHidden bool   `json:"show_hidden,omitempty" jsonschema:"Include hidden boards from installed platforms"`
+}
+
+// BoardListAllOutput returns compact board definitions from installed cores.
+type BoardListAllOutput struct {
+	Boards []arduino.BoardSummary `json:"boards"`
+}
+
+// BoardListAll lists boards provided by installed platforms.
+func (s *DoctorService) BoardListAll(ctx context.Context, in BoardListAllInput) (*BoardListAllOutput, error) {
+	boards, err := s.cli.BoardListAll(ctx, arduino.BoardListAllRequest{
+		Query:      in.Query,
+		ShowHidden: in.ShowHidden,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if boards == nil {
+		boards = []arduino.BoardSummary{}
+	}
+	return &BoardListAllOutput{Boards: boards}, nil
+}
+
+// BoardDetailsInput configures board_details.
+type BoardDetailsInput struct {
+	FQBN string `json:"fqbn" jsonschema:"Target board FQBN (vendor:arch:board[:options])"`
+}
+
+// BoardDetailsOutput returns compact board metadata and menu options.
+type BoardDetailsOutput struct {
+	*arduino.BoardDetails
+}
+
+// BoardDetails queries configuration options and programmers for a board FQBN.
+func (s *DoctorService) BoardDetails(ctx context.Context, in BoardDetailsInput) (*BoardDetailsOutput, error) {
+	if err := fsguard.ValidateFQBN(in.FQBN); err != nil {
+		return nil, err
+	}
+	det, err := s.cli.BoardDetails(ctx, in.FQBN)
+	if err != nil {
+		return nil, err
+	}
+	return &BoardDetailsOutput{BoardDetails: det}, nil
+}
+
+// CoreListInput configures core_list.
+type CoreListInput struct {
+	Refresh bool `json:"refresh,omitempty" jsonschema:"Bypass cached core list metadata and re-query arduino-cli directly"`
+}
+
+// CoreListOutput returns installed Arduino board platforms.
+type CoreListOutput struct {
+	Cores []arduino.InstalledCore `json:"cores"`
+}
+
+// CoreList lists installed board platforms using the shared generation-stamped metadata cache.
+func (s *DoctorService) CoreList(ctx context.Context, in CoreListInput) (*CoreListOutput, error) {
+	useCache := s.metaCache != nil && s.metaCache.ttl > 0 && !in.Refresh
+	if useCache {
+		if cached, ok := s.metaCache.getCores(s.clock.Now()); ok {
+			if cached == nil {
+				cached = []arduino.InstalledCore{}
+			}
+			return &CoreListOutput{Cores: cached}, nil
+		}
+	}
+	var gen uint64
+	if s.metaCache != nil {
+		gen = s.metaCache.coresGeneration()
+	}
+	cores, err := s.cli.CoreList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if s.metaCache != nil && s.metaCache.ttl > 0 {
+		s.metaCache.setCoresIfGen(gen, cores)
+	}
+	if cores == nil {
+		cores = []arduino.InstalledCore{}
+	}
+	return &CoreListOutput{Cores: cloneCores(cores)}, nil
+}
+
+// CoreInstallInput configures core_install.
+type CoreInstallInput struct {
+	CoreSpec       string `json:"core_spec" jsonschema:"Board core identifier formatted as packager:arch or packager:arch@version"`
+	UpdateIndex    bool   `json:"update_index,omitempty" jsonschema:"Run core update-index before installing"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Optional timeout in seconds (max 600)"`
+}
+
+// CoreInstallOutput summarizes a core installation result.
+type CoreInstallOutput struct {
+	CoreSpec     string `json:"core_spec"`
+	UpdatedIndex bool   `json:"updated_index"`
+	Output       string `json:"output,omitempty"`
+	Stderr       string `json:"stderr,omitempty"`
+	DurationMS   int64  `json:"duration_ms"`
+}
+
+// CoreInstall validates inputs, serializes via pkgLock, installs the core, and always
+// invalidates the generation-stamped cores cache before releasing pkgLock.
+func (s *DoctorService) CoreInstall(ctx context.Context, in CoreInstallInput) (*CoreInstallOutput, error) {
+	if err := fsguard.ValidateCoreSpec(in.CoreSpec); err != nil {
+		return nil, err
+	}
+	timeout, err := validateTimeout(in.TimeoutSeconds, maxCoreInstallTimeoutSeconds, "core_install")
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := s.acquirePkgLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if s.metaCache != nil {
+		defer s.metaCache.invalidateCores()
+	}
+	res, err := s.cli.CoreInstall(ctx, arduino.CoreInstallRequest{
+		CoreSpec:    in.CoreSpec,
+		UpdateIndex: in.UpdateIndex,
+		Timeout:     timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &CoreInstallOutput{
+		CoreSpec:     res.CoreSpec,
+		UpdatedIndex: res.UpdatedIndex,
+		Output:       res.Output,
+		Stderr:       res.Stderr,
+		DurationMS:   res.Duration.Milliseconds(),
+	}, nil
+}
+
+// LibListInput configures lib_list.
+type LibListInput struct {
+	All       bool   `json:"all,omitempty" jsonschema:"Include built-in and platform-bundled libraries"`
+	Updatable bool   `json:"updatable,omitempty" jsonschema:"Show only libraries with newer versions available"`
+	FQBN      string `json:"fqbn,omitempty" jsonschema:"Optional target board FQBN to scope platform libraries"`
+}
+
+// LibListOutput returns installed Arduino libraries.
+type LibListOutput struct {
+	Libraries []arduino.InstalledLibrary `json:"libraries"`
+}
+
+// LibList lists installed Arduino libraries.
+func (s *DoctorService) LibList(ctx context.Context, in LibListInput) (*LibListOutput, error) {
+	if in.FQBN != "" {
+		if err := fsguard.ValidateFQBN(in.FQBN); err != nil {
+			return nil, err
+		}
+	}
+	libs, err := s.cli.LibList(ctx, arduino.LibListRequest{
+		All:       in.All,
+		Updatable: in.Updatable,
+		FQBN:      in.FQBN,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if libs == nil {
+		libs = []arduino.InstalledLibrary{}
+	}
+	return &LibListOutput{Libraries: libs}, nil
+}
+
+// LibSearchInput configures lib_search.
+type LibSearchInput struct {
+	Query          string `json:"query" jsonschema:"Search query (2..128 chars; whitespace-separated AND terms)"`
+	Limit          int    `json:"limit,omitempty" jsonschema:"Maximum number of results to return (default 25, max 100)"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Optional timeout in seconds (max 120)"`
+}
+
+// LibSearchOutput returns bounded library index search hits as a JSON object.
+type LibSearchOutput struct {
+	Query        string                     `json:"query"`
+	TotalMatches int                        `json:"total_matches"`
+	Returned     int                        `json:"returned"`
+	Truncated    bool                       `json:"truncated"`
+	Libraries    []arduino.LibrarySearchHit `json:"libraries"`
+}
+
+// LibSearch searches the Arduino Library Index with strict query, limit, and timeout validation.
+func (s *DoctorService) LibSearch(ctx context.Context, in LibSearchInput) (*LibSearchOutput, error) {
+	timeout, err := validateTimeout(in.TimeoutSeconds, maxLibSearchTimeoutSeconds, "lib_search")
+	if err != nil {
+		return nil, err
+	}
+	if err := fsguard.ValidateSearchQuery(in.Query); err != nil {
+		return nil, err
+	}
+	limit := in.Limit
+	if limit == 0 {
+		limit = defaultLibSearchLimit
+	} else if limit < 0 || limit > maxLibSearchLimit {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("lib_search limit must be between 1 and %d (got %d)", maxLibSearchLimit, limit),
+			"Provide a limit between 1 and 100, or omit for the default (25).",
+		)
+	}
+	res, err := s.cli.LibSearch(ctx, arduino.LibSearchRequest{
+		Query:   in.Query,
+		Limit:   limit,
+		Timeout: timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	libs := res.Libraries
+	if libs == nil {
+		libs = []arduino.LibrarySearchHit{}
+	}
+	return &LibSearchOutput{
+		Query:        res.Query,
+		TotalMatches: res.TotalMatches,
+		Returned:     res.Returned,
+		Truncated:    res.Truncated,
+		Libraries:    libs,
+	}, nil
+}
+
+// LibInstallInput configures lib_install.
+type LibInstallInput struct {
+	LibrarySpec    string `json:"library_spec" jsonschema:"Arduino Library Index name optionally pinned with @version"`
+	UpdateIndex    bool   `json:"update_index,omitempty" jsonschema:"Run lib update-index before installing"`
+	NoDeps         bool   `json:"no_deps,omitempty" jsonschema:"Skip installing library dependencies (--no-deps)"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Optional timeout in seconds (max 600)"`
+}
+
+// LibInstallOutput summarizes a library installation result.
+type LibInstallOutput struct {
+	LibrarySpec  string `json:"library_spec"`
+	UpdatedIndex bool   `json:"updated_index"`
+	NoDeps       bool   `json:"no_deps"`
+	Output       string `json:"output,omitempty"`
+	Stderr       string `json:"stderr,omitempty"`
+	DurationMS   int64  `json:"duration_ms"`
+}
+
+// LibInstall validates inputs, serializes via pkgLock, and installs a library from the official index.
+func (s *DoctorService) LibInstall(ctx context.Context, in LibInstallInput) (*LibInstallOutput, error) {
+	if err := fsguard.ValidateLibrarySpec(in.LibrarySpec); err != nil {
+		return nil, err
+	}
+	timeout, err := validateTimeout(in.TimeoutSeconds, maxLibInstallTimeoutSeconds, "lib_install")
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := s.acquirePkgLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	res, err := s.cli.LibInstall(ctx, arduino.LibInstallRequest{
+		LibrarySpec: in.LibrarySpec,
+		UpdateIndex: in.UpdateIndex,
+		NoDeps:      in.NoDeps,
+		Timeout:     timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &LibInstallOutput{
+		LibrarySpec:  res.LibrarySpec,
+		UpdatedIndex: res.UpdatedIndex,
+		NoDeps:       res.NoDeps,
+		Output:       res.Output,
+		Stderr:       res.Stderr,
+		DurationMS:   res.Duration.Milliseconds(),
+	}, nil
 }
 
 // CompileInput configures sketch_compile.

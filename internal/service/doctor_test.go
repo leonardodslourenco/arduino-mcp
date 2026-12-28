@@ -23,12 +23,18 @@ import (
 )
 
 type fakeCLI struct {
-	versionFn    func(ctx context.Context) (*arduino.VersionInfo, error)
-	configDumpFn func(ctx context.Context) (*arduino.ConfigDumpResult, error)
-	coreListFn   func(ctx context.Context) ([]arduino.InstalledCore, error)
-	boardListFn  func(ctx context.Context) ([]arduino.DetectedPort, error)
-	compileFn    func(ctx context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error)
-	uploadFn     func(ctx context.Context, req arduino.UploadRequest) (*arduino.UploadResult, error)
+	versionFn      func(ctx context.Context) (*arduino.VersionInfo, error)
+	configDumpFn   func(ctx context.Context) (*arduino.ConfigDumpResult, error)
+	coreListFn     func(ctx context.Context) ([]arduino.InstalledCore, error)
+	coreInstallFn  func(ctx context.Context, req arduino.CoreInstallRequest) (*arduino.CoreInstallResult, error)
+	boardListFn    func(ctx context.Context) ([]arduino.DetectedPort, error)
+	boardListAllFn func(ctx context.Context, req arduino.BoardListAllRequest) ([]arduino.BoardSummary, error)
+	boardDetailsFn func(ctx context.Context, fqbn string) (*arduino.BoardDetails, error)
+	libListFn      func(ctx context.Context, req arduino.LibListRequest) ([]arduino.InstalledLibrary, error)
+	libSearchFn    func(ctx context.Context, req arduino.LibSearchRequest) (*arduino.LibSearchResult, error)
+	libInstallFn   func(ctx context.Context, req arduino.LibInstallRequest) (*arduino.LibInstallResult, error)
+	compileFn      func(ctx context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error)
+	uploadFn       func(ctx context.Context, req arduino.UploadRequest) (*arduino.UploadResult, error)
 }
 
 func (f *fakeCLI) Version(ctx context.Context) (*arduino.VersionInfo, error) {
@@ -49,11 +55,47 @@ func (f *fakeCLI) CoreList(ctx context.Context) ([]arduino.InstalledCore, error)
 	}
 	return []arduino.InstalledCore{}, nil
 }
+func (f *fakeCLI) CoreInstall(ctx context.Context, req arduino.CoreInstallRequest) (*arduino.CoreInstallResult, error) {
+	if f.coreInstallFn != nil {
+		return f.coreInstallFn(ctx, req)
+	}
+	return &arduino.CoreInstallResult{CoreSpec: req.CoreSpec, UpdatedIndex: req.UpdateIndex}, nil
+}
 func (f *fakeCLI) BoardList(ctx context.Context) ([]arduino.DetectedPort, error) {
 	if f.boardListFn != nil {
 		return f.boardListFn(ctx)
 	}
 	return nil, nil
+}
+func (f *fakeCLI) BoardListAll(ctx context.Context, req arduino.BoardListAllRequest) ([]arduino.BoardSummary, error) {
+	if f.boardListAllFn != nil {
+		return f.boardListAllFn(ctx, req)
+	}
+	return []arduino.BoardSummary{}, nil
+}
+func (f *fakeCLI) BoardDetails(ctx context.Context, fqbn string) (*arduino.BoardDetails, error) {
+	if f.boardDetailsFn != nil {
+		return f.boardDetailsFn(ctx, fqbn)
+	}
+	return &arduino.BoardDetails{FQBN: fqbn}, nil
+}
+func (f *fakeCLI) LibList(ctx context.Context, req arduino.LibListRequest) ([]arduino.InstalledLibrary, error) {
+	if f.libListFn != nil {
+		return f.libListFn(ctx, req)
+	}
+	return []arduino.InstalledLibrary{}, nil
+}
+func (f *fakeCLI) LibSearch(ctx context.Context, req arduino.LibSearchRequest) (*arduino.LibSearchResult, error) {
+	if f.libSearchFn != nil {
+		return f.libSearchFn(ctx, req)
+	}
+	return &arduino.LibSearchResult{Query: req.Query, Libraries: []arduino.LibrarySearchHit{}}, nil
+}
+func (f *fakeCLI) LibInstall(ctx context.Context, req arduino.LibInstallRequest) (*arduino.LibInstallResult, error) {
+	if f.libInstallFn != nil {
+		return f.libInstallFn(ctx, req)
+	}
+	return &arduino.LibInstallResult{LibrarySpec: req.LibrarySpec, UpdatedIndex: req.UpdateIndex, NoDeps: req.NoDeps}, nil
 }
 func (f *fakeCLI) Compile(ctx context.Context, req arduino.CompileRequest) (*arduino.CompileResult, error) {
 	if f.compileFn != nil {
@@ -1371,4 +1413,253 @@ func TestDoctorEnvironmentCheck_MultiRootWorkspaceSet(t *testing.T) {
 	if out.WorkspaceSource != string(fsguard.WorkspaceSourceEnv) {
 		t.Fatalf("WorkspaceSource = %q, want env", out.WorkspaceSource)
 	}
+}
+
+func TestDoctorService_DiscoveryAndCoreCacheSharing(t *testing.T) {
+	h := newTestHarness(t)
+	var coreCalls atomic.Int32
+	h.cli.coreListFn = func(_ context.Context) ([]arduino.InstalledCore, error) {
+		n := coreCalls.Add(1)
+		if n == 1 {
+			return []arduino.InstalledCore{{ID: "arduino:avr", InstalledVersion: "1.8.6"}}, nil
+		}
+		return []arduino.InstalledCore{{ID: "esp32:esp32", InstalledVersion: "3.1.1"}}, nil
+	}
+	h.cli.boardListAllFn = func(_ context.Context, req arduino.BoardListAllRequest) ([]arduino.BoardSummary, error) {
+		if req.Query != "esp32" || !req.ShowHidden {
+			t.Errorf("unexpected BoardListAllRequest: %+v", req)
+		}
+		return nil, nil
+	}
+	h.cli.boardDetailsFn = func(_ context.Context, fqbn string) (*arduino.BoardDetails, error) {
+		return &arduino.BoardDetails{FQBN: fqbn, Name: "Arduino Nano"}, nil
+	}
+	h.cli.libListFn = func(_ context.Context, req arduino.LibListRequest) ([]arduino.InstalledLibrary, error) {
+		if !req.All || !req.Updatable {
+			t.Errorf("unexpected LibListRequest: %+v", req)
+		}
+		return nil, nil
+	}
+	h.cli.libSearchFn = func(_ context.Context, req arduino.LibSearchRequest) (*arduino.LibSearchResult, error) {
+		if req.Limit != 25 || req.Query != "wifi" {
+			t.Errorf("unexpected LibSearchRequest: %+v", req)
+		}
+		return &arduino.LibSearchResult{Query: req.Query}, nil
+	}
+
+	// BoardListAll normalizes nil to non-nil slice.
+	allOut, err := h.svc.BoardListAll(context.Background(), BoardListAllInput{Query: "esp32", ShowHidden: true})
+	if err != nil || allOut.Boards == nil {
+		t.Fatalf("BoardListAll = (%+v, %v), want non-nil slice", allOut, err)
+	}
+	detOut, err := h.svc.BoardDetails(context.Background(), BoardDetailsInput{FQBN: "arduino:avr:nano"})
+	if err != nil || detOut.Name != "Arduino Nano" {
+		t.Fatalf("BoardDetails = (%+v, %v)", detOut, err)
+	}
+	libOut, err := h.svc.LibList(context.Background(), LibListInput{All: true, Updatable: true})
+	if err != nil || libOut.Libraries == nil {
+		t.Fatalf("LibList = (%+v, %v), want non-nil slice", libOut, err)
+	}
+	searchOut, err := h.svc.LibSearch(context.Background(), LibSearchInput{Query: "wifi"})
+	if err != nil || searchOut.Libraries == nil {
+		t.Fatalf("LibSearch = (%+v, %v), want non-nil slice", searchOut, err)
+	}
+
+	// Validation errors on LibSearch.
+	if _, err := h.svc.LibSearch(context.Background(), LibSearchInput{Query: "-bad"}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("LibSearch(-bad) err=%v, want ErrValidation", err)
+	}
+	if _, err := h.svc.LibSearch(context.Background(), LibSearchInput{Query: "wifi", Limit: 101}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("LibSearch(limit=101) err=%v, want ErrValidation", err)
+	}
+	if _, err := h.svc.LibSearch(context.Background(), LibSearchInput{Query: "wifi", TimeoutSeconds: -1}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("LibSearch(timeout=-1) err=%v, want ErrValidation", err)
+	}
+
+	// CoreList shares metaCache with DoctorEnvironmentCheck.
+	c1, err := h.svc.CoreList(context.Background(), CoreListInput{})
+	if err != nil || len(c1.Cores) != 1 || c1.Cores[0].ID != "arduino:avr" || coreCalls.Load() != 1 {
+		t.Fatalf("first CoreList = (%+v, %v), calls=%d", c1, err, coreCalls.Load())
+	}
+	c2, err := h.svc.CoreList(context.Background(), CoreListInput{})
+	if err != nil || c2.Cores[0].ID != "arduino:avr" || coreCalls.Load() != 1 {
+		t.Fatalf("cached CoreList should reuse cache: (%+v, %v), calls=%d", c2, err, coreCalls.Load())
+	}
+	envOut, err := h.svc.DoctorEnvironmentCheck(context.Background(), EnvironmentCheckInput{})
+	if err != nil || len(envOut.InstalledCores) != 1 || envOut.InstalledCores[0].ID != "arduino:avr" || coreCalls.Load() != 1 {
+		t.Fatalf("DoctorEnvironmentCheck should reuse shared core cache: (%+v, %v), calls=%d", envOut, err, coreCalls.Load())
+	}
+	c3, err := h.svc.CoreList(context.Background(), CoreListInput{Refresh: true})
+	if err != nil || c3.Cores[0].ID != "esp32:esp32" || coreCalls.Load() != 2 {
+		t.Fatalf("refreshed CoreList = (%+v, %v), calls=%d", c3, err, coreCalls.Load())
+	}
+}
+
+func TestDoctorService_PkgLockSerializationAndCancel(t *testing.T) {
+	h := newTestHarness(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+
+	track := func() func() {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		return func() { inFlight.Add(-1) }
+	}
+
+	h.cli.coreInstallFn = func(_ context.Context, req arduino.CoreInstallRequest) (*arduino.CoreInstallResult, error) {
+		done := track()
+		defer done()
+		close(entered)
+		<-release
+		return &arduino.CoreInstallResult{CoreSpec: req.CoreSpec}, nil
+	}
+	h.cli.libInstallFn = func(_ context.Context, req arduino.LibInstallRequest) (*arduino.LibInstallResult, error) {
+		done := track()
+		defer done()
+		return &arduino.LibInstallResult{LibrarySpec: req.LibrarySpec}, nil
+	}
+
+	// Start core install holding pkgLock.
+	coreErrCh := make(chan error, 1)
+	go func() {
+		_, err := h.svc.CoreInstall(context.Background(), CoreInstallInput{CoreSpec: "arduino:avr"})
+		coreErrCh <- err
+	}()
+	<-entered
+
+	// Invalid inputs fail validation BEFORE waiting on pkgLock.
+	if _, err := h.svc.CoreInstall(context.Background(), CoreInstallInput{CoreSpec: "https://bad"}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("invalid CoreInstall should fail before lock, got %v", err)
+	}
+	if _, err := h.svc.LibInstall(context.Background(), LibInstallInput{LibrarySpec: "bad.zip"}); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("invalid LibInstall should fail before lock, got %v", err)
+	}
+
+	// Pre-canceled context fast-fails immediately.
+	preCanceled, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if _, err := h.svc.LibInstall(preCanceled, LibInstallInput{LibrarySpec: "ArduinoJson"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled LibInstall err=%v, want context.Canceled", err)
+	}
+
+	// Blocked waiter cancels cleanly.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelWait()
+	if _, err := h.svc.LibInstall(waitCtx, LibInstallInput{LibrarySpec: "ArduinoJson"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked LibInstall timeout err=%v, want DeadlineExceeded", err)
+	}
+
+	// Concurrent lib install waits until core install releases lock.
+	libErrCh := make(chan error, 1)
+	go func() {
+		_, err := h.svc.LibInstall(context.Background(), LibInstallInput{LibrarySpec: "ArduinoJson"})
+		libErrCh <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if inFlight.Load() != 1 {
+		t.Fatalf("expected only 1 mutating package op in flight, got %d", inFlight.Load())
+	}
+	close(release)
+	if err := <-coreErrCh; err != nil {
+		t.Fatalf("CoreInstall error = %v", err)
+	}
+	if err := <-libErrCh; err != nil {
+		t.Fatalf("LibInstall error = %v", err)
+	}
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("maxInFlight = %d, want 1 (pkgLock must serialize core_install and lib_install)", maxInFlight.Load())
+	}
+}
+
+func TestDoctorService_CoresGenInvalidationAndRaceFree(t *testing.T) {
+	t.Run("CoreInstall invalidates cache on both success and failure", func(t *testing.T) {
+		h := newTestHarness(t)
+		var listCalls atomic.Int32
+		h.cli.coreListFn = func(_ context.Context) ([]arduino.InstalledCore, error) {
+			n := listCalls.Add(1)
+			return []arduino.InstalledCore{{ID: "core-v", InstalledVersion: string(rune('0' + n))}}, nil
+		}
+		// Seed cache.
+		if _, err := h.svc.CoreList(context.Background(), CoreListInput{}); err != nil {
+			t.Fatal(err)
+		}
+		if listCalls.Load() != 1 {
+			t.Fatalf("calls=%d, want 1", listCalls.Load())
+		}
+		// Success invalidates.
+		if _, err := h.svc.CoreInstall(context.Background(), CoreInstallInput{CoreSpec: "arduino:avr"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.svc.CoreList(context.Background(), CoreListInput{}); err != nil {
+			t.Fatal(err)
+		}
+		if listCalls.Load() != 2 {
+			t.Fatalf("calls=%d after CoreInstall success, want 2", listCalls.Load())
+		}
+		// Failure ALSO invalidates.
+		h.cli.coreInstallFn = func(_ context.Context, _ arduino.CoreInstallRequest) (*arduino.CoreInstallResult, error) {
+			return nil, domain.NewError(domain.ErrInstallFailed, "partial failure", "retry")
+		}
+		if _, err := h.svc.CoreInstall(context.Background(), CoreInstallInput{CoreSpec: "esp32:esp32"}); !domain.IsCode(err, domain.ErrInstallFailed) {
+			t.Fatalf("expected ErrInstallFailed, got %v", err)
+		}
+		if _, err := h.svc.CoreList(context.Background(), CoreListInput{}); err != nil {
+			t.Fatal(err)
+		}
+		if listCalls.Load() != 3 {
+			t.Fatalf("calls=%d after CoreInstall failure, want 3", listCalls.Load())
+		}
+	})
+
+	t.Run("in-flight CoreList started before CoreInstall cannot overwrite invalidated cache", func(t *testing.T) {
+		h := newTestHarness(t)
+		listStarted := make(chan struct{})
+		releaseStaleList := make(chan struct{})
+		var listCalls atomic.Int32
+		h.cli.coreListFn = func(_ context.Context) ([]arduino.InstalledCore, error) {
+			n := listCalls.Add(1)
+			if n == 1 {
+				close(listStarted)
+				<-releaseStaleList
+				return []arduino.InstalledCore{{ID: "stale:core", InstalledVersion: "0.1.0"}}, nil
+			}
+			return []arduino.InstalledCore{{ID: "fresh:core", InstalledVersion: "2.0.0"}}, nil
+		}
+
+		staleDone := make(chan error, 1)
+		go func() {
+			_, err := h.svc.CoreList(context.Background(), CoreListInput{})
+			staleDone <- err
+		}()
+		<-listStarted
+
+		// CoreInstall runs and invalidates cache (bumping coresGen) while stale CoreList is in flight.
+		if _, err := h.svc.CoreInstall(context.Background(), CoreInstallInput{CoreSpec: "fresh:core"}); err != nil {
+			t.Fatal(err)
+		}
+		// Now let the stale CoreList finish and try to store its stale snapshot.
+		close(releaseStaleList)
+		if err := <-staleDone; err != nil {
+			t.Fatal(err)
+		}
+
+		// Subsequent CoreList MUST miss the cache and observe fresh:core.
+		out, err := h.svc.CoreList(context.Background(), CoreListInput{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Cores) != 1 || out.Cores[0].ID != "fresh:core" {
+			t.Fatalf("got stale cache after generation-stamped invalidation: %+v", out.Cores)
+		}
+		if listCalls.Load() != 2 {
+			t.Fatalf("calls=%d, want 2", listCalls.Load())
+		}
+	})
 }

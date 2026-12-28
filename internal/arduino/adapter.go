@@ -20,14 +20,24 @@ import (
 )
 
 const (
-	defaultBinaryPath      = "arduino-cli"
-	defaultMetadataTimeout = 15 * time.Second
-	defaultCompileTimeout  = 180 * time.Second
-	defaultUploadTimeout   = 120 * time.Second
-	defaultMetadataCap     = 2 * 1024 * 1024
-	defaultBuildOutputCap  = 4 * 1024 * 1024
-	maxErrorDetailBytes    = 64 * 1024
+	defaultBinaryPath         = "arduino-cli"
+	defaultMetadataTimeout    = 15 * time.Second
+	defaultCompileTimeout     = 180 * time.Second
+	defaultUploadTimeout      = 120 * time.Second
+	defaultLibSearchTimeout   = 30 * time.Second
+	defaultCoreInstallTimeout = 300 * time.Second
+	defaultLibInstallTimeout  = 180 * time.Second
+	defaultMetadataCap        = 2 * 1024 * 1024
+	defaultBuildOutputCap     = 4 * 1024 * 1024
+	defaultBoardListAllCap    = 8 * 1024 * 1024
+	defaultLibSearchCap       = 16 * 1024 * 1024
+	defaultLibSearchLimit     = 25
+	maxLibSearchLimit         = 100
+	maxBoardQueryLength       = 128
+	maxErrorDetailBytes       = 64 * 1024
 )
+
+const unsafeInstallEnvKey = "ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL"
 
 var allowedWarningsLevels = map[string]struct{}{
 	"":        {},
@@ -61,7 +71,13 @@ type Client interface {
 	Version(ctx context.Context) (*VersionInfo, error)
 	ConfigDump(ctx context.Context) (*ConfigDumpResult, error)
 	CoreList(ctx context.Context) ([]InstalledCore, error)
+	CoreInstall(ctx context.Context, req CoreInstallRequest) (*CoreInstallResult, error)
 	BoardList(ctx context.Context) ([]DetectedPort, error)
+	BoardListAll(ctx context.Context, req BoardListAllRequest) ([]BoardSummary, error)
+	BoardDetails(ctx context.Context, fqbn string) (*BoardDetails, error)
+	LibList(ctx context.Context, req LibListRequest) ([]InstalledLibrary, error)
+	LibSearch(ctx context.Context, req LibSearchRequest) (*LibSearchResult, error)
+	LibInstall(ctx context.Context, req LibInstallRequest) (*LibInstallResult, error)
 	Compile(ctx context.Context, req CompileRequest) (*CompileResult, error)
 	Upload(ctx context.Context, req UploadRequest) (*UploadResult, error)
 }
@@ -758,6 +774,538 @@ func (a *CLIAdapter) Upload(ctx context.Context, req UploadRequest) (*UploadResu
 		Stderr:            raw.Stderr,
 		Duration:          res.Duration,
 	}, nil
+}
+
+// BoardListAll queries `arduino-cli board listall --json` and returns compact sorted board summaries.
+func (a *CLIAdapter) BoardListAll(ctx context.Context, req BoardListAllRequest) ([]BoardSummary, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	query, err := validateOptionalBoardQuery(req.Query)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"board", "listall", "--json"}
+	if req.ShowHidden {
+		args = append(args, "--show-hidden")
+	}
+	if query != "" {
+		args = append(args, query)
+	}
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           args,
+		Timeout:        defaultMetadataTimeout,
+		MaxStdoutBytes: defaultBoardListAllCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli board listall"); err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, domain.NewError(
+			domain.ErrInternal,
+			fmt.Sprintf("arduino-cli board listall exited with status %d", res.ExitCode),
+			"Verify your arduino-cli installation and board package index.",
+		).WithDetails(commandFailureDetails(res))
+	}
+
+	trimmed := bytes.TrimSpace(res.Stdout)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"incompatible arduino-cli v0.x board listall JSON shape (top-level array)",
+			"Upgrade to arduino-cli >= 1.0.",
+		)
+	}
+	var payload struct {
+		Boards []struct {
+			Name     string `json:"name"`
+			FQBN     string `json:"fqbn"`
+			Hidden   bool   `json:"hidden"`
+			Platform struct {
+				Metadata struct {
+					ID         string `json:"id"`
+					Maintainer string `json:"maintainer"`
+				} `json:"metadata"`
+				Release struct {
+					Name    string `json:"name"`
+					Version string `json:"version"`
+				} `json:"release"`
+			} `json:"platform"`
+		} `json:"boards"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli board listall JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			err,
+		)
+	}
+	boards := make([]BoardSummary, 0, len(payload.Boards))
+	for _, b := range payload.Boards {
+		boards = append(boards, BoardSummary{
+			Name:            b.Name,
+			FQBN:            b.FQBN,
+			PlatformID:      b.Platform.Metadata.ID,
+			PlatformName:    b.Platform.Release.Name,
+			PlatformVersion: b.Platform.Release.Version,
+			Maintainer:      b.Platform.Metadata.Maintainer,
+			Hidden:          b.Hidden,
+		})
+	}
+	sort.Slice(boards, func(i, j int) bool {
+		if boards[i].FQBN != boards[j].FQBN {
+			return boards[i].FQBN < boards[j].FQBN
+		}
+		return boards[i].Name < boards[j].Name
+	})
+	return boards, nil
+}
+
+// BoardDetails queries `arduino-cli board details --json -b <fqbn>` and returns compact board metadata.
+func (a *CLIAdapter) BoardDetails(ctx context.Context, fqbn string) (*BoardDetails, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	if err := fsguard.ValidateFQBN(fqbn); err != nil {
+		return nil, err
+	}
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           []string{"board", "details", "--json", "-b", fqbn},
+		Timeout:        defaultMetadataTimeout,
+		MaxStdoutBytes: defaultBuildOutputCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli board details"); err != nil {
+		return nil, err
+	}
+	jsonErr := extractJSONError(res.Stdout)
+	if res.ExitCode != 0 || jsonErr != "" {
+		joined := strings.Join([]string{jsonErr, string(res.Stdout), string(res.Stderr)}, "\n")
+		details := setBoundedDetails(map[string]any{
+			"fqbn":      fqbn,
+			"exit_code": res.ExitCode,
+			"error":     jsonErr,
+		}, map[string]string{
+			"stdout": string(res.Stdout),
+			"stderr": string(res.Stderr),
+		})
+		if m := coreNotFoundWithIDRe.FindStringSubmatch(joined); len(m) == 2 {
+			code, hint, extra := buildCoreNotInstalledError(deriveCoreID(m[1], fqbn))
+			for k, v := range extra {
+				details[k] = v
+			}
+			return nil, domain.NewError(
+				code,
+				firstNonEmpty(jsonErr, fmt.Sprintf("board core for %q is not installed", fqbn)),
+				hint,
+			).WithDetails(details)
+		}
+		if coreNotInstalledBareRe.MatchString(joined) {
+			code, hint, extra := buildCoreNotInstalledError(deriveCoreID("", fqbn))
+			for k, v := range extra {
+				details[k] = v
+			}
+			return nil, domain.NewError(
+				code,
+				firstNonEmpty(jsonErr, fmt.Sprintf("board core for %q is not installed", fqbn)),
+				hint,
+			).WithDetails(details)
+		}
+		return nil, domain.NewError(
+			domain.ErrInternal,
+			firstNonEmpty(jsonErr, fmt.Sprintf("arduino-cli board details exited with status %d", res.ExitCode)),
+			"Verify the FQBN exists in an installed board core.",
+		).WithDetails(details)
+	}
+
+	var raw struct {
+		FQBN         string `json:"fqbn"`
+		Name         string `json:"name"`
+		Version      string `json:"version"`
+		PropertiesID string `json:"properties_id"`
+		Official     bool   `json:"official"`
+		Package      struct {
+			Name       string `json:"name"`
+			Maintainer string `json:"maintainer"`
+		} `json:"package"`
+		Platform struct {
+			Architecture string `json:"architecture"`
+			Name         string `json:"name"`
+		} `json:"platform"`
+		ConfigOptions []BoardConfigOption `json:"config_options"`
+		Programmers   []BoardProgrammer   `json:"programmers"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(res.Stdout), &raw); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli board details JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			err,
+		)
+	}
+	return &BoardDetails{
+		FQBN:              firstNonEmpty(raw.FQBN, fqbn),
+		Name:              raw.Name,
+		Version:           raw.Version,
+		PropertiesID:      raw.PropertiesID,
+		Official:          raw.Official,
+		PackageName:       raw.Package.Name,
+		PackageMaintainer: raw.Package.Maintainer,
+		PlatformArch:      raw.Platform.Architecture,
+		PlatformName:      raw.Platform.Name,
+		ConfigOptions:     raw.ConfigOptions,
+		Programmers:       raw.Programmers,
+	}, nil
+}
+
+// CoreInstall installs an Arduino board core with strict spec validation and forced safe environment.
+func (a *CLIAdapter) CoreInstall(ctx context.Context, req CoreInstallRequest) (*CoreInstallResult, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	if err := fsguard.ValidateCoreSpec(req.CoreSpec); err != nil {
+		return nil, err
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = defaultCoreInstallTimeout
+	}
+	var totalDuration time.Duration
+	if req.UpdateIndex {
+		updRes, err := a.runGuardedLifecycleCmd(ctx, []string{"core", "update-index", "--json"}, timeout, "arduino-cli core update-index", "update_index", "core_spec", req.CoreSpec)
+		if err != nil {
+			return nil, err
+		}
+		totalDuration += updRes.Duration
+	}
+	instRes, err := a.runGuardedLifecycleCmd(ctx, []string{"core", "install", "--json", req.CoreSpec}, timeout, "arduino-cli core install", "install", "core_spec", req.CoreSpec)
+	if err != nil {
+		return nil, err
+	}
+	totalDuration += instRes.Duration
+	return &CoreInstallResult{
+		CoreSpec:     req.CoreSpec,
+		UpdatedIndex: req.UpdateIndex,
+		Output:       strings.TrimSpace(string(instRes.Stdout)),
+		Stderr:       strings.TrimSpace(string(instRes.Stderr)),
+		Duration:     totalDuration,
+	}, nil
+}
+
+// LibList queries `arduino-cli lib list --json` and returns sorted installed libraries.
+func (a *CLIAdapter) LibList(ctx context.Context, req LibListRequest) ([]InstalledLibrary, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	if req.FQBN != "" {
+		if err := fsguard.ValidateFQBN(req.FQBN); err != nil {
+			return nil, err
+		}
+	}
+	args := []string{"lib", "list", "--json"}
+	if req.All {
+		args = append(args, "--all")
+	}
+	if req.Updatable {
+		args = append(args, "--updatable")
+	}
+	if req.FQBN != "" {
+		args = append(args, "-b", req.FQBN)
+	}
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           args,
+		Timeout:        defaultMetadataTimeout,
+		MaxStdoutBytes: defaultBuildOutputCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli lib list"); err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, domain.NewError(
+			domain.ErrInternal,
+			fmt.Sprintf("arduino-cli lib list exited with status %d", res.ExitCode),
+			"Verify your arduino-cli installation and library directory.",
+		).WithDetails(commandFailureDetails(res))
+	}
+	trimmed := bytes.TrimSpace(res.Stdout)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"incompatible arduino-cli v0.x lib list JSON shape (top-level array)",
+			"Upgrade to arduino-cli >= 1.0.",
+		)
+	}
+	var payload struct {
+		InstalledLibraries []struct {
+			Library InstalledLibrary `json:"library"`
+		} `json:"installed_libraries"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli lib list JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			err,
+		)
+	}
+	libs := make([]InstalledLibrary, 0, len(payload.InstalledLibraries))
+	for _, entry := range payload.InstalledLibraries {
+		libs = append(libs, entry.Library)
+	}
+	sort.Slice(libs, func(i, j int) bool {
+		if libs[i].Name != libs[j].Name {
+			return libs[i].Name < libs[j].Name
+		}
+		if libs[i].Version != libs[j].Version {
+			return libs[i].Version < libs[j].Version
+		}
+		return libs[i].Location < libs[j].Location
+	})
+	return libs, nil
+}
+
+// LibSearch searches the Arduino Library Index with tokenized terms and bounded output.
+func (a *CLIAdapter) LibSearch(ctx context.Context, req LibSearchRequest) (*LibSearchResult, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	tokens, err := fsguard.ParseSearchQuery(req.Query)
+	if err != nil {
+		return nil, err
+	}
+	limit := req.Limit
+	if limit == 0 {
+		limit = defaultLibSearchLimit
+	} else if limit < 0 || limit > maxLibSearchLimit {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("lib search limit must be between 1 and %d (got %d)", maxLibSearchLimit, limit),
+			"Provide a limit between 1 and 100, or omit for the default (25).",
+		)
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = defaultLibSearchTimeout
+	}
+	args := make([]string, 0, 4+len(tokens))
+	args = append(args, "lib", "search", "--json", "--omit-releases-details")
+	args = append(args, tokens...)
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           args,
+		Timeout:        timeout,
+		MaxStdoutBytes: defaultLibSearchCap,
+		MaxStderrBytes: defaultMetadataCap,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTruncation(res, "arduino-cli lib search"); err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, domain.NewError(
+			domain.ErrInternal,
+			fmt.Sprintf("arduino-cli lib search exited with status %d", res.ExitCode),
+			"Verify network access and the Arduino Library Index.",
+		).WithDetails(commandFailureDetails(res))
+	}
+	trimmed := bytes.TrimSpace(res.Stdout)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		return nil, domain.NewError(
+			domain.ErrParseJSON,
+			"incompatible arduino-cli v0.x lib search JSON shape (top-level array)",
+			"Upgrade to arduino-cli >= 1.0.",
+		)
+	}
+	var payload struct {
+		Libraries []struct {
+			Name   string `json:"name"`
+			Latest struct {
+				Version       string   `json:"version"`
+				Author        string   `json:"author"`
+				Maintainer    string   `json:"maintainer"`
+				Sentence      string   `json:"sentence"`
+				Category      string   `json:"category"`
+				Architectures []string `json:"architectures"`
+				Website       string   `json:"website"`
+				License       string   `json:"license"`
+			} `json:"latest"`
+			AvailableVersions []string `json:"available_versions"`
+		} `json:"libraries"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, domain.WrapError(
+			domain.ErrParseJSON,
+			"failed to parse arduino-cli lib search JSON output",
+			"Ensure arduino-cli >= 1.0 is installed.",
+			err,
+		)
+	}
+	total := len(payload.Libraries)
+	truncated := total > limit
+	count := total
+	if count > limit {
+		count = limit
+	}
+	hits := make([]LibrarySearchHit, 0, count)
+	for i := 0; i < count; i++ {
+		lib := payload.Libraries[i]
+		hits = append(hits, LibrarySearchHit{
+			Name:                   lib.Name,
+			LatestVersion:          lib.Latest.Version,
+			Author:                 lib.Latest.Author,
+			Maintainer:             lib.Latest.Maintainer,
+			Sentence:               lib.Latest.Sentence,
+			Category:               lib.Latest.Category,
+			Architectures:          lib.Latest.Architectures,
+			Website:                lib.Latest.Website,
+			License:                lib.Latest.License,
+			AvailableVersionsCount: len(lib.AvailableVersions),
+		})
+	}
+	return &LibSearchResult{
+		Query:        strings.Join(tokens, " "),
+		TotalMatches: total,
+		Returned:     len(hits),
+		Truncated:    truncated,
+		Libraries:    hits,
+	}, nil
+}
+
+// LibInstall installs a library from the Arduino Library Index with strict validation and forced safe environment.
+func (a *CLIAdapter) LibInstall(ctx context.Context, req LibInstallRequest) (*LibInstallResult, error) {
+	if err := a.ensureReady(false); err != nil {
+		return nil, err
+	}
+	if err := fsguard.ValidateLibrarySpec(req.LibrarySpec); err != nil {
+		return nil, err
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = defaultLibInstallTimeout
+	}
+	var totalDuration time.Duration
+	if req.UpdateIndex {
+		updRes, err := a.runGuardedLifecycleCmd(ctx, []string{"lib", "update-index", "--json"}, timeout, "arduino-cli lib update-index", "update_index", "library_spec", req.LibrarySpec)
+		if err != nil {
+			return nil, err
+		}
+		totalDuration += updRes.Duration
+	}
+	args := []string{"lib", "install", "--json"}
+	if req.NoDeps {
+		args = append(args, "--no-deps")
+	}
+	args = append(args, req.LibrarySpec)
+	instRes, err := a.runGuardedLifecycleCmd(ctx, args, timeout, "arduino-cli lib install", "install", "library_spec", req.LibrarySpec)
+	if err != nil {
+		return nil, err
+	}
+	totalDuration += instRes.Duration
+	return &LibInstallResult{
+		LibrarySpec:  req.LibrarySpec,
+		UpdatedIndex: req.UpdateIndex,
+		NoDeps:       req.NoDeps,
+		Output:       strings.TrimSpace(string(instRes.Stdout)),
+		Stderr:       strings.TrimSpace(string(instRes.Stderr)),
+		Duration:     totalDuration,
+	}, nil
+}
+
+func (a *CLIAdapter) runGuardedLifecycleCmd(ctx context.Context, args []string, timeout time.Duration, op, step, specKey, specVal string) (execx.CommandResult, error) {
+	res, err := a.runner.Run(ctx, execx.CommandSpec{
+		Binary:         a.binaryPath,
+		Args:           args,
+		Timeout:        timeout,
+		MaxStdoutBytes: defaultBuildOutputCap,
+		MaxStderrBytes: defaultBuildOutputCap,
+		EnvOverrides:   map[string]string{unsafeInstallEnvKey: "false"},
+	})
+	if err != nil {
+		return execx.CommandResult{}, err
+	}
+	if err := checkTruncation(res, op); err != nil {
+		return execx.CommandResult{}, err
+	}
+	jsonErr := extractJSONError(res.Stdout)
+	if res.ExitCode != 0 || jsonErr != "" {
+		details := setBoundedDetails(map[string]any{
+			"step":      step,
+			specKey:     specVal,
+			"exit_code": res.ExitCode,
+			"error":     jsonErr,
+		}, map[string]string{
+			"stdout": string(res.Stdout),
+			"stderr": string(res.Stderr),
+		})
+		return execx.CommandResult{}, domain.NewError(
+			domain.ErrInstallFailed,
+			firstNonEmpty(jsonErr, fmt.Sprintf("%s failed (exit code %d)", op, res.ExitCode)),
+			"Verify the package identifier, network connectivity, and package index availability.",
+		).WithDetails(details)
+	}
+	return res, nil
+}
+
+func validateOptionalBoardQuery(query string) (string, error) {
+	for i := 0; i < len(query); i++ {
+		if query[i] < 0x20 || query[i] == 0x7f {
+			return "", domain.NewError(
+				domain.ErrValidation,
+				"board listall query must not contain control characters",
+				"Provide a plain-text board filter up to 128 characters.",
+			)
+		}
+	}
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > maxBoardQueryLength {
+		return "", domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("board listall query exceeds maximum length of %d characters", maxBoardQueryLength),
+			"Provide a shorter board filter.",
+		)
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return "", domain.NewError(
+			domain.ErrValidation,
+			"board listall query must not start with '-'",
+			"Remove leading hyphens from the board filter.",
+		)
+	}
+	return trimmed, nil
+}
+
+func extractJSONError(stdout []byte) string {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.Error)
 }
 
 func (a *CLIAdapter) ensureReady(requireGuard bool) error {

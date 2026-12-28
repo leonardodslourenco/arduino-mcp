@@ -1,0 +1,61 @@
+{
+  "fqbn": "arduino:avr:nano",
+  "name": "Arduino Nano",
+  "version": "1.8.6",
+  "properties_id": "nano",
+  "official": true,
+  "package": {
+    "name": "arduino",
+    "maintainer": "Arduino"
+  },
+  "platform": {
+    "architecture": "avr",
+    "name": "Arduino AVR Boards"
+  },
+  "config_options": [
+    {
+      "option": "cpu",
+      "option_label": "Processor",
+      "values": [
+        {
+          "value": "atmega328",
+          "value_label": "ATmega328P",
+          "selected": true
+        },
+        {
+          "value": "atmega328old",
+          "value_label": "ATmega328P (Old Bootloader)",
+          "selected": false
+        },
+        {
+          "value": "atmega168",
+          "value_label": "ATmega168",
+          "selected": false
+        }
+      ]
+    }
+  ],
+  "programmers": [
+    {
+      "id": "avrispmkii",
+      "name": "AVRISP mkII",
+      "platform": "arduino:avr"
+    },
+    {
+      "id": "arduinoisp",
+      "name": "ArduinoISP",
+      "platform": "arduino:avr"
+    }
+  ],
+  "build_properties": [
+    "build.mcu=atmega328p",
+    "build.f_cpu=16000000L"
+  ],
+  "tools_dependencies": [
+    {
+      "packager": "arduino",
+      "name": "avr-gcc",
+      "version": "7.3.0-atmel3.6.1-arduino7"
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "boards": [
+    {
+      "name": "ESP32S3 Dev Module",
+      "fqbn": "esp32:esp32:esp32s3",
+      "platform": {
+        "metadata": {
+          "id": "esp32:esp32",
+          "maintainer": "Espressif Systems"
+        },
+        "release": {
+          "name": "esp32",
+          "version": "3.1.1",
+          "boards": [
+            { "name": "ESP32S3 Dev Module", "fqbn": "esp32:esp32:esp32s3" },
+            { "name": "ESP32 Dev Module", "fqbn": "esp32:esp32:esp32" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Arduino Uno",
+      "fqbn": "arduino:avr:uno",
+      "platform": {
+        "metadata": {
+          "id": "arduino:avr",
+          "maintainer": "Arduino"
+        },
+        "release": {
+          "name": "Arduino AVR Boards",
+          "version": "1.8.6",
+          "boards": [
+            { "name": "Arduino Uno", "fqbn": "arduino:avr:uno" },
+            { "name": "Arduino Nano", "fqbn": "arduino:avr:nano" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Hidden Legacy Board",
+      "fqbn": "arduino:avr:diecimila",
+      "hidden": true,
+      "platform": {
+        "metadata": {
+          "id": "arduino:avr",
+          "maintainer": "Arduino"
+        },
+        "release": {
+          "name": "Arduino AVR Boards",
+          "version": "1.8.6",
+          "boards": []
+        }
+      }
+    }
+  ]
+}

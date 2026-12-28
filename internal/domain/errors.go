@@ -20,6 +20,7 @@ const (
 	ErrCompileFailed     ErrorCode = "COMPILE_FAILED"
 	ErrCoreNotInstalled  ErrorCode = "CORE_NOT_INSTALLED"
 	ErrLibraryMissing    ErrorCode = "LIBRARY_MISSING"
+	ErrInstallFailed     ErrorCode = "INSTALL_FAILED"
 	ErrUploadFailed      ErrorCode = "UPLOAD_FAILED"
 	ErrELFNotFound       ErrorCode = "ELF_NOT_FOUND"
 	ErrStaleELF          ErrorCode = "STALE_ELF"

@@ -18,6 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 	"github.com/leonardodslourenco/arduino-mcp/internal/memreport"
 	"github.com/leonardodslourenco/arduino-mcp/internal/serialmon"
@@ -25,18 +26,25 @@ import (
 )
 
 type fakeService struct {
-	envFn     func(context.Context, service.EnvironmentCheckInput) (*service.EnvironmentCheckOutput, error)
-	boardsFn  func(context.Context, service.BoardListInput) (*service.BoardListOutput, error)
-	compileFn func(context.Context, service.CompileInput) (*service.CompileOutput, error)
-	uploadFn  func(context.Context, service.UploadInput) (*service.UploadOutput, error)
-	startFn   func(context.Context, service.SerialStartInput) (*service.SerialStatusOutput, error)
-	readFn    func(context.Context, service.SerialReadInput) (*service.SerialReadOutput, error)
-	writeFn   func(context.Context, service.SerialWriteInput) (*service.SerialWriteOutput, error)
-	resetFn   func(context.Context, service.SerialResetInput) (*service.SerialResetOutput, error)
-	stopFn    func(context.Context, service.SerialStopInput) (*service.SerialStatusOutput, error)
-	diagFn    func(context.Context, service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error)
-	crashFn   func(context.Context, service.CrashDecodeInput) (*service.CrashDecodeOutput, error)
-	memFn     func(context.Context, service.MemoryReportInput) (*service.MemoryReportOutput, error)
+	envFn          func(context.Context, service.EnvironmentCheckInput) (*service.EnvironmentCheckOutput, error)
+	boardsFn       func(context.Context, service.BoardListInput) (*service.BoardListOutput, error)
+	boardListAllFn func(context.Context, service.BoardListAllInput) (*service.BoardListAllOutput, error)
+	boardDetailsFn func(context.Context, service.BoardDetailsInput) (*service.BoardDetailsOutput, error)
+	coreListFn     func(context.Context, service.CoreListInput) (*service.CoreListOutput, error)
+	coreInstallFn  func(context.Context, service.CoreInstallInput) (*service.CoreInstallOutput, error)
+	libListFn      func(context.Context, service.LibListInput) (*service.LibListOutput, error)
+	libSearchFn    func(context.Context, service.LibSearchInput) (*service.LibSearchOutput, error)
+	libInstallFn   func(context.Context, service.LibInstallInput) (*service.LibInstallOutput, error)
+	compileFn      func(context.Context, service.CompileInput) (*service.CompileOutput, error)
+	uploadFn       func(context.Context, service.UploadInput) (*service.UploadOutput, error)
+	startFn        func(context.Context, service.SerialStartInput) (*service.SerialStatusOutput, error)
+	readFn         func(context.Context, service.SerialReadInput) (*service.SerialReadOutput, error)
+	writeFn        func(context.Context, service.SerialWriteInput) (*service.SerialWriteOutput, error)
+	resetFn        func(context.Context, service.SerialResetInput) (*service.SerialResetOutput, error)
+	stopFn         func(context.Context, service.SerialStopInput) (*service.SerialStatusOutput, error)
+	diagFn         func(context.Context, service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error)
+	crashFn        func(context.Context, service.CrashDecodeInput) (*service.CrashDecodeOutput, error)
+	memFn          func(context.Context, service.MemoryReportInput) (*service.MemoryReportOutput, error)
 }
 
 func (f *fakeService) DoctorEnvironmentCheck(ctx context.Context, in service.EnvironmentCheckInput) (*service.EnvironmentCheckOutput, error) {
@@ -50,6 +58,48 @@ func (f *fakeService) BoardList(ctx context.Context, in service.BoardListInput) 
 		return f.boardsFn(ctx, in)
 	}
 	return &service.BoardListOutput{}, nil
+}
+func (f *fakeService) BoardListAll(ctx context.Context, in service.BoardListAllInput) (*service.BoardListAllOutput, error) {
+	if f.boardListAllFn != nil {
+		return f.boardListAllFn(ctx, in)
+	}
+	return &service.BoardListAllOutput{Boards: []arduino.BoardSummary{}}, nil
+}
+func (f *fakeService) BoardDetails(ctx context.Context, in service.BoardDetailsInput) (*service.BoardDetailsOutput, error) {
+	if f.boardDetailsFn != nil {
+		return f.boardDetailsFn(ctx, in)
+	}
+	return &service.BoardDetailsOutput{BoardDetails: &arduino.BoardDetails{FQBN: in.FQBN}}, nil
+}
+func (f *fakeService) CoreList(ctx context.Context, in service.CoreListInput) (*service.CoreListOutput, error) {
+	if f.coreListFn != nil {
+		return f.coreListFn(ctx, in)
+	}
+	return &service.CoreListOutput{Cores: []arduino.InstalledCore{}}, nil
+}
+func (f *fakeService) CoreInstall(ctx context.Context, in service.CoreInstallInput) (*service.CoreInstallOutput, error) {
+	if f.coreInstallFn != nil {
+		return f.coreInstallFn(ctx, in)
+	}
+	return &service.CoreInstallOutput{CoreSpec: in.CoreSpec, UpdatedIndex: in.UpdateIndex}, nil
+}
+func (f *fakeService) LibList(ctx context.Context, in service.LibListInput) (*service.LibListOutput, error) {
+	if f.libListFn != nil {
+		return f.libListFn(ctx, in)
+	}
+	return &service.LibListOutput{Libraries: []arduino.InstalledLibrary{}}, nil
+}
+func (f *fakeService) LibSearch(ctx context.Context, in service.LibSearchInput) (*service.LibSearchOutput, error) {
+	if f.libSearchFn != nil {
+		return f.libSearchFn(ctx, in)
+	}
+	return &service.LibSearchOutput{Query: in.Query, Libraries: []arduino.LibrarySearchHit{}}, nil
+}
+func (f *fakeService) LibInstall(ctx context.Context, in service.LibInstallInput) (*service.LibInstallOutput, error) {
+	if f.libInstallFn != nil {
+		return f.libInstallFn(ctx, in)
+	}
+	return &service.LibInstallOutput{LibrarySpec: in.LibrarySpec, UpdatedIndex: in.UpdateIndex, NoDeps: in.NoDeps}, nil
 }
 func (f *fakeService) SketchCompile(ctx context.Context, in service.CompileInput) (*service.CompileOutput, error) {
 	if f.compileFn != nil {
@@ -212,7 +262,7 @@ func TestServer_ProtocolToolsErrorsAndIsolation(t *testing.T) {
 		t.Fatalf("client.Connect() error = %v", err)
 	}
 
-	// 1. Verify exact 12 registered tool names.
+	// 1. Verify exact 19 registered tool names.
 	listRes, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools() error = %v", err)
@@ -223,9 +273,16 @@ func TestServer_ProtocolToolsErrorsAndIsolation(t *testing.T) {
 	}
 	sort.Strings(gotNames)
 	wantNames := []string{
+		"board_details",
 		"board_list",
+		"board_listall",
+		"core_install",
+		"core_list",
 		"crash_decode",
 		"doctor_environment_check",
+		"lib_install",
+		"lib_list",
+		"lib_search",
 		"memory_report",
 		"serial_diagnose",
 		"serial_monitor_read",
@@ -545,6 +602,13 @@ func TestServer_ToolAnnotations(t *testing.T) {
 	want := map[string]wantAnnot{
 		"doctor_environment_check": {readOnly: true, destructive: false, idempotent: true, openWorld: false},
 		"board_list":               {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"board_listall":            {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"board_details":            {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"core_list":                {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"core_install":             {readOnly: false, destructive: false, idempotent: true, openWorld: true},
+		"lib_list":                 {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"lib_search":               {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"lib_install":              {readOnly: false, destructive: false, idempotent: true, openWorld: true},
 		"serial_monitor_read":      {readOnly: true, destructive: false, idempotent: true, openWorld: false},
 		"serial_diagnose":          {readOnly: true, destructive: false, idempotent: true, openWorld: false},
 		"crash_decode":             {readOnly: true, destructive: false, idempotent: true, openWorld: false},

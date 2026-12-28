@@ -27,6 +27,13 @@ const (
 type Service interface {
 	DoctorEnvironmentCheck(ctx context.Context, in service.EnvironmentCheckInput) (*service.EnvironmentCheckOutput, error)
 	BoardList(ctx context.Context, in service.BoardListInput) (*service.BoardListOutput, error)
+	BoardListAll(ctx context.Context, in service.BoardListAllInput) (*service.BoardListAllOutput, error)
+	BoardDetails(ctx context.Context, in service.BoardDetailsInput) (*service.BoardDetailsOutput, error)
+	CoreList(ctx context.Context, in service.CoreListInput) (*service.CoreListOutput, error)
+	CoreInstall(ctx context.Context, in service.CoreInstallInput) (*service.CoreInstallOutput, error)
+	LibList(ctx context.Context, in service.LibListInput) (*service.LibListOutput, error)
+	LibSearch(ctx context.Context, in service.LibSearchInput) (*service.LibSearchOutput, error)
+	LibInstall(ctx context.Context, in service.LibInstallInput) (*service.LibInstallOutput, error)
 	SketchCompile(ctx context.Context, in service.CompileInput) (*service.CompileOutput, error)
 	SketchUpload(ctx context.Context, in service.UploadInput) (*service.UploadOutput, error)
 	SerialMonitorStart(ctx context.Context, in service.SerialStartInput) (*service.SerialStatusOutput, error)
@@ -55,7 +62,7 @@ type Server struct {
 	onShutdown func(ctx context.Context) error
 }
 
-// New constructs a Server and registers all 12 typed MCP tools.
+// New constructs a Server and registers all 19 typed MCP tools.
 func New(svc Service, opts Options) (*Server, error) {
 	if svc == nil {
 		return nil, domain.NewError(domain.ErrValidation, "service dependency is required", "")
@@ -107,6 +114,48 @@ func New(svc Service, opts Options) (*Server, error) {
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
 	}, false, svc.BoardList)
+	registerTool(s, "board_listall", "List compact board definitions provided by installed Arduino cores.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, false, svc.BoardListAll)
+	registerTool(s, "board_details", "Show compact configuration options and programmers for a board FQBN.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, false, svc.BoardDetails)
+	registerTool(s, "core_list", "List installed Arduino board platforms using the shared metadata cache.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, false, svc.CoreList)
+	registerTool(s, "core_install", "Install an Arduino board core (packager:arch[@version]) with strict validation and safe env isolation.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(true),
+	}, false, svc.CoreInstall)
+	registerTool(s, "lib_list", "List installed Arduino libraries.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, false, svc.LibList)
+	registerTool(s, "lib_search", "Search the Arduino Library Index with bounded, untrusted-framed output.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(true),
+	}, true, svc.LibSearch)
+	registerTool(s, "lib_install", "Install a library from the official Arduino Library Index (Name[@version]) with strict validation and safe env isolation.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(true),
+	}, false, svc.LibInstall)
 	registerTool(s, "sketch_compile", "Compile an Arduino sketch within the workspace, record its build manifest, and persist Flash/RAM usage.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(false),

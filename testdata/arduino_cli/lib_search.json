@@ -1,0 +1,46 @@
+{
+  "libraries": [
+    {
+      "name": "ArduinoJson",
+      "latest": {
+        "version": "7.3.1",
+        "author": "Benoit Blanchon",
+        "maintainer": "Benoit Blanchon <blog.benoitblanchon.fr>",
+        "sentence": "A simple and efficient JSON library for embedded C++.",
+        "category": "Data Processing",
+        "architectures": ["*"],
+        "website": "https://arduinojson.org",
+        "license": "MIT"
+      },
+      "available_versions": ["7.3.0", "7.3.1"]
+    },
+    {
+      "name": "Adafruit GFX Library",
+      "latest": {
+        "version": "1.11.11",
+        "author": "Adafruit",
+        "maintainer": "Adafruit <info@adafruit.com>",
+        "sentence": "Adafruit GFX graphics core library.",
+        "category": "Display",
+        "architectures": ["*"],
+        "website": "https://github.com/adafruit/Adafruit-GFX-Library",
+        "license": "BSD"
+      },
+      "available_versions": ["1.11.9", "1.11.10", "1.11.11"]
+    },
+    {
+      "name": "FastLED",
+      "latest": {
+        "version": "3.9.0",
+        "author": "Daniel Garcia",
+        "maintainer": "Zach Vorhies",
+        "sentence": "Multi-platform library for controlling dozens of different types of LEDs.",
+        "category": "Display",
+        "architectures": ["*"],
+        "website": "https://fastled.io",
+        "license": "MIT"
+      },
+      "available_versions": ["3.9.0"]
+    }
+  ]
+}

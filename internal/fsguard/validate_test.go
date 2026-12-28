@@ -208,3 +208,188 @@ func TestValidateHexAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateCoreSpec(t *testing.T) {
+	valid := []string{
+		"arduino:avr",
+		"esp32:esp32",
+		"esp8266:esp8266@3.1.2",
+		"esp32:esp32@3.2.0-rc1+build.1",
+		"vendor.1:arch_2@1.0.0",
+		"MyVendor:my-arch@2.3.4",
+	}
+	for _, spec := range valid {
+		if err := fsguard.ValidateCoreSpec(spec); err != nil {
+			t.Errorf("ValidateCoreSpec(%q) unexpected error: %v", spec, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"arduino",
+		"arduino:",
+		":avr",
+		"arduino:avr:uno",
+		"arduino:avr@",
+		"arduino:avr@1.0@2.0",
+		"-arduino:avr",
+		"arduino:-avr",
+		"arduino:avr@-1.0",
+		"arduino:avr:uno",
+		"arduino:avr with space",
+		"arduino:avr\n",
+		"arduino:avr\t",
+		"arduino:avr\x00",
+		"arduino:avr\x7f",
+		"arduino:..avr",
+		"..:avr",
+		"arduino:avr@1..2",
+		"https://example.com/pkg.json",
+		"arduino/avr:core",
+		`arduino\avr:core`,
+		"arduino:avr/" + strings.Repeat("a", 10),
+		"a:b@" + strings.Repeat("1", 130),
+		strings.Repeat("a", 65) + ":" + strings.Repeat("b", 65),
+		"arduino:avr@1.0;id",
+		"arduino:avr@1.0 beta",
+		".arduino:avr",
+		"arduino:.avr",
+		"arduino:avr@.1",
+	}
+	for _, spec := range invalid {
+		err := fsguard.ValidateCoreSpec(spec)
+		if !domain.IsCode(err, domain.ErrValidation) {
+			t.Errorf("ValidateCoreSpec(%q) = %v, want ErrValidation", spec, err)
+		}
+	}
+}
+
+func TestValidateLibrarySpec(t *testing.T) {
+	valid := []string{
+		"ArduinoJson",
+		"ArduinoJson@7.3.1",
+		"Adafruit GFX Library",
+		"Adafruit GFX Library@1.11.11",
+		"FastLED@3.9.0-beta.1+meta",
+		"WiFiManager@2.0.17",
+		"PubSubClient",
+		"U8g2",
+		"ESP32-BLE-Arduino@1.0.1",
+	}
+	for _, spec := range valid {
+		if err := fsguard.ValidateLibrarySpec(spec); err != nil {
+			t.Errorf("ValidateLibrarySpec(%q) unexpected error: %v", spec, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		" ",
+		" ArduinoJson",
+		"ArduinoJson ",
+		"Adafruit\tGFX",
+		"ArduinoJson\n",
+		"ArduinoJson\r\n",
+		"ArduinoJson\x00",
+		"ArduinoJson\x7f",
+		"-ArduinoJson",
+		"--zip-path",
+		"ArduinoJson@",
+		"@1.0.0",
+		"ArduinoJson@1.0@2.0",
+		"ArduinoJson@-1.0",
+		"ArduinoJson@1..2",
+		"ArduinoJson@1.0 beta",
+		"https://github.com/bblanchon/ArduinoJson.git",
+		"http://example.com/lib.zip",
+		"file:///tmp/lib.zip",
+		"git@github.com:org/repo.git",
+		"GIT@github.com:org/repo",
+		"foo/bar",
+		`foo\bar`,
+		"foo..bar",
+		"../secret",
+		"MyLib.zip",
+		"MyLib.ZIP",
+		"MyLib.git",
+		"MyLib.tar",
+		"MyLib.tar.gz",
+		"MyLib.tgz",
+		"MyLib.tar.bz2",
+		"MyLib.tar.xz",
+		"MyLib.zip@1.0.0",
+		"MyLib.tar.gz@2.0.0",
+		"MyLib;whoami",
+		"MyLib|cat",
+		"MyLib&echo",
+		"MyLib$HOME",
+		"MyLib`id`",
+		"MyLib<in",
+		"MyLib>out",
+		"MyLib(a)",
+		"MyLib{a}",
+		`MyLib"quoted"`,
+		"MyLib'quoted'",
+		"MyLib @1.0.0",
+		"MyLib@ 1.0.0",
+		strings.Repeat("L", 129),
+		"Adafruit  GFX",
+	}
+	for _, spec := range invalid {
+		err := fsguard.ValidateLibrarySpec(spec)
+		if !domain.IsCode(err, domain.ErrValidation) {
+			t.Errorf("ValidateLibrarySpec(%q) = %v, want ErrValidation", spec, err)
+		}
+	}
+}
+
+func TestParseAndValidateSearchQuery(t *testing.T) {
+	valid := []struct {
+		in   string
+		want []string
+	}{
+		{"WiFi", []string{"WiFi"}},
+		{"  Adafruit   GFX   Library  ", []string{"Adafruit", "GFX", "Library"}},
+		{"BME280 i2c", []string{"BME280", "i2c"}},
+		{"ab", []string{"ab"}},
+		{strings.Repeat("a", 128), []string{strings.Repeat("a", 128)}},
+	}
+	for _, tc := range valid {
+		got, err := fsguard.ParseSearchQuery(tc.in)
+		if err != nil {
+			t.Errorf("ParseSearchQuery(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+			t.Errorf("ParseSearchQuery(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+		if err := fsguard.ValidateSearchQuery(tc.in); err != nil {
+			t.Errorf("ValidateSearchQuery(%q) unexpected error: %v", tc.in, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"a",
+		" a ",
+		"-flag",
+		"--all",
+		"adafruit --zip-path",
+		"adafruit -b",
+		"wifi\tscan",
+		"wifi\nscan",
+		"wifi\rscan",
+		"wifi\x00",
+		"wifi\x7f",
+		strings.Repeat("a", 129),
+	}
+	for _, q := range invalid {
+		if _, err := fsguard.ParseSearchQuery(q); !domain.IsCode(err, domain.ErrValidation) {
+			t.Errorf("ParseSearchQuery(%q) = %v, want ErrValidation", q, err)
+		}
+		if err := fsguard.ValidateSearchQuery(q); !domain.IsCode(err, domain.ErrValidation) {
+			t.Errorf("ValidateSearchQuery(%q) = %v, want ErrValidation", q, err)
+		}
+	}
+}
