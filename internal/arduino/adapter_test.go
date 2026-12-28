@@ -1,8 +1,11 @@
 package arduino_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -28,6 +31,37 @@ func (f *fakeRunner) Run(ctx context.Context, spec execx.CommandSpec) (execx.Com
 		return execx.CommandResult{}, nil
 	}
 	return f.fn(ctx, spec)
+}
+
+type fakeStreamingRunner struct {
+	calls       []execx.CommandSpec
+	streamCalls int
+	fn          func(ctx context.Context, spec execx.CommandSpec, consume func(io.Reader) error) (execx.CommandResult, error)
+}
+
+func (f *fakeStreamingRunner) Run(_ context.Context, spec execx.CommandSpec) (execx.CommandResult, error) {
+	f.calls = append(f.calls, spec)
+	return execx.CommandResult{}, errors.New("unexpected buffered Run call on streaming runner")
+}
+
+func (f *fakeStreamingRunner) RunStream(ctx context.Context, spec execx.CommandSpec, consume func(io.Reader) error) (execx.CommandResult, error) {
+	f.calls = append(f.calls, spec)
+	f.streamCalls++
+	if f.fn == nil {
+		return execx.CommandResult{}, nil
+	}
+	return f.fn(ctx, spec, consume)
+}
+
+func newStreamingTestAdapter(t *testing.T, fn func(context.Context, execx.CommandSpec, func(io.Reader) error) (execx.CommandResult, error)) (*arduino.CLIAdapter, *fakeStreamingRunner) {
+	t.Helper()
+	ws := t.TempDir()
+	guard, err := fsguard.NewWorkspaceGuard(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := &fakeStreamingRunner{fn: fn}
+	return arduino.NewCLIAdapter(sr, guard, "", nil), sr
 }
 
 func readFixture(t *testing.T, name string) []byte {
@@ -1004,8 +1038,8 @@ func TestCLIAdapter_BoardListAll(t *testing.T) {
 		if !reflect.DeepEqual(call.Args, wantArgs) {
 			t.Fatalf("args = %v, want %v", call.Args, wantArgs)
 		}
-		if call.MaxStdoutBytes != 8*1024*1024 {
-			t.Fatalf("MaxStdoutBytes = %d, want 8 MiB", call.MaxStdoutBytes)
+		if call.MaxStdoutBytes != 128*1024*1024 {
+			t.Fatalf("MaxStdoutBytes = %d, want 128 MiB", call.MaxStdoutBytes)
 		}
 		if len(boards) != 3 {
 			t.Fatalf("len(boards) = %d, want 3", len(boards))
@@ -1048,6 +1082,147 @@ func TestCLIAdapter_BoardListAll(t *testing.T) {
 			t.Fatalf("truncated BoardListAll error = %v, want ErrOutputTruncated", err)
 		}
 	})
+
+	t.Run("handles ESP32-like >10 MiB payload streamed without truncation", func(t *testing.T) {
+		const numBoards = 350
+		payload := buildSyntheticESP32BoardListAllJSON(numBoards)
+		if len(payload) <= 10*1024*1024 {
+			t.Fatalf("synthetic payload too small: %d bytes, want > 10 MiB", len(payload))
+		}
+		adapter, sr := newStreamingTestAdapter(t, func(_ context.Context, spec execx.CommandSpec, consume func(io.Reader) error) (execx.CommandResult, error) {
+			if spec.MaxStdoutBytes != 128*1024*1024 {
+				t.Errorf("MaxStdoutBytes = %d, want 128 MiB", spec.MaxStdoutBytes)
+			}
+			if spec.Timeout != 30*time.Second {
+				t.Errorf("Timeout = %v, want 30s", spec.Timeout)
+			}
+			if err := consume(bytes.NewReader(payload)); err != nil {
+				return execx.CommandResult{}, err
+			}
+			return execx.CommandResult{ExitCode: 0}, nil
+		})
+		boards, err := adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{})
+		if err != nil {
+			t.Fatalf("BoardListAll failed on %d-byte ESP32 payload: %v", len(payload), err)
+		}
+		if sr.streamCalls != 1 {
+			t.Fatalf("streamCalls = %d, want 1", sr.streamCalls)
+		}
+		if len(boards) != numBoards {
+			t.Fatalf("len(boards) = %d, want %d", len(boards), numBoards)
+		}
+		if boards[0].FQBN != "esp32:esp32:esp32_synth_dev_module_000" || boards[numBoards-1].FQBN != "esp32:esp32:esp32_synth_dev_module_349" {
+			t.Fatalf("unexpected sort order: first=%q last=%q", boards[0].FQBN, boards[numBoards-1].FQBN)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"null boards", `{"boards": null}`},
+		{"empty object", `{}`},
+		{"unknown extra fields", `{"meta":{"nested":[1,2,3]},"boards":null,"extra":"ignored"}`},
+	} {
+		t.Run("accepts "+tc.name+" as empty slice", func(t *testing.T) {
+			adapter, _ := newStreamingTestAdapter(t, func(_ context.Context, _ execx.CommandSpec, consume func(io.Reader) error) (execx.CommandResult, error) {
+				err := consume(strings.NewReader(tc.body))
+				return execx.CommandResult{ExitCode: 0}, err
+			})
+			boards, err := adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{})
+			if err != nil {
+				t.Fatalf("BoardListAll(%s) error = %v", tc.name, err)
+			}
+			if boards == nil || len(boards) != 0 {
+				t.Fatalf("BoardListAll(%s) = %#v, want non-nil empty slice", tc.name, boards)
+			}
+		})
+	}
+
+	t.Run("streaming rejects trailing garbage with ErrParseJSON", func(t *testing.T) {
+		adapter, _ := newStreamingTestAdapter(t, func(_ context.Context, _ execx.CommandSpec, consume func(io.Reader) error) (execx.CommandResult, error) {
+			err := consume(strings.NewReader(`{"boards":[]} garbage`))
+			return execx.CommandResult{ExitCode: 0}, err
+		})
+		if _, err := adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{}); !domain.IsCode(err, domain.ErrParseJSON) {
+			t.Fatalf("trailing garbage error = %v, want ErrParseJSON", err)
+		}
+	})
+
+	t.Run("streaming non-zero exit returns ErrInternal with stdout/stderr details", func(t *testing.T) {
+		adapter, _ := newStreamingTestAdapter(t, func(_ context.Context, _ execx.CommandSpec, consume func(io.Reader) error) (execx.CommandResult, error) {
+			_ = consume(strings.NewReader("not-json-error"))
+			return execx.CommandResult{
+				Stdout:   []byte("not-json-error"),
+				Stderr:   []byte("cli stderr boom"),
+				ExitCode: 7,
+			}, nil
+		})
+		_, err := adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{})
+		docErr, ok := domain.AsDoctorError(err)
+		if !ok || docErr.Code != domain.ErrInternal {
+			t.Fatalf("non-zero exit error = %v, want ErrInternal", err)
+		}
+		if docErr.Details["stdout"] != "not-json-error" || docErr.Details["stderr"] != "cli stderr boom" || docErr.Details["exit_code"] != 7 {
+			t.Fatalf("unexpected details: %+v", docErr.Details)
+		}
+	})
+
+	t.Run("streaming rejects truncated stdout with ErrOutputTruncated", func(t *testing.T) {
+		adapter, _ := newStreamingTestAdapter(t, func(_ context.Context, _ execx.CommandSpec, consume func(io.Reader) error) (execx.CommandResult, error) {
+			_ = consume(strings.NewReader(`{"boards":[`))
+			return execx.CommandResult{StdoutTruncated: true}, nil
+		})
+		if _, err := adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{}); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("truncated streaming error = %v, want ErrOutputTruncated", err)
+		}
+	})
+
+	t.Run("streaming rejects more than maxBoardListAllEntries with ErrOutputTruncated", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString(`{"boards":[`)
+		for i := 0; i < 20001; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`{"name":"B","fqbn":"a:b:c"}`)
+		}
+		sb.WriteString(`]}`)
+		body := sb.String()
+
+		adapter, _ := newStreamingTestAdapter(t, func(_ context.Context, _ execx.CommandSpec, consume func(io.Reader) error) (execx.CommandResult, error) {
+			err := consume(strings.NewReader(body))
+			return execx.CommandResult{ExitCode: 0}, err
+		})
+		if _, err := adapter.BoardListAll(context.Background(), arduino.BoardListAllRequest{}); !domain.IsCode(err, domain.ErrOutputTruncated) {
+			t.Fatalf("excess board entries error = %v, want ErrOutputTruncated", err)
+		}
+	})
+}
+
+func buildSyntheticESP32BoardListAllJSON(n int) []byte {
+	var releaseBoards bytes.Buffer
+	releaseBoards.WriteByte('[')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			releaseBoards.WriteByte(',')
+		}
+		fmt.Fprintf(&releaseBoards, `{"name":"ESP32 Synthetic Development Module Variant %03d","fqbn":"esp32:esp32:esp32_synth_dev_module_%03d"}`, i, i)
+	}
+	releaseBoards.WriteByte(']')
+	releaseBoardsJSON := releaseBoards.String()
+
+	var out bytes.Buffer
+	out.Grow(n * (len(releaseBoardsJSON) + 256))
+	out.WriteString(`{"boards":[`)
+	for i := n - 1; i >= 0; i-- {
+		if i < n-1 {
+			out.WriteByte(',')
+		}
+		fmt.Fprintf(&out, `{"name":"ESP32 Synthetic Development Module Variant %03d","fqbn":"esp32:esp32:esp32_synth_dev_module_%03d","hidden":false,"platform":{"metadata":{"id":"esp32:esp32","maintainer":"Espressif Systems"},"release":{"name":"esp32","version":"3.1.1","boards":%s}}}`, i, i, releaseBoardsJSON)
+	}
+	out.WriteString(`]}`)
+	return out.Bytes()
 }
 
 func TestCLIAdapter_BoardDetails(t *testing.T) {

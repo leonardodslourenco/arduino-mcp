@@ -2,7 +2,7 @@
   "name": "arduino-mcp",
   "displayName": "Arduino MCP",
   "description": "Manage Arduino cores and libraries, diagnose builds, Flash/RAM usage, exclusive serial sessions, and ESP32/ESP8266 crash backtraces via arduino-cli using arduino-mcp.",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "author": {
     "name": "Leonardo Lourenço"
   },

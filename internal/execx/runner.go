@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -21,7 +22,12 @@ const (
 	DefaultMaxStdoutBytes = 2 * 1024 * 1024
 	// DefaultMaxStderrBytes is applied when CommandSpec.MaxStderrBytes <= 0.
 	DefaultMaxStderrBytes = 2 * 1024 * 1024
+
+	streamErrorPrefixCap = 64 * 1024
+	streamErrorDrainCap  = 64 * 1024
 )
+
+var errStreamLimitExceeded = errors.New("stream stdout byte limit exceeded")
 
 var disallowedShells = map[string]struct{}{
 	"cmd":            {},
@@ -143,6 +149,12 @@ type CommandRunner interface {
 	Run(ctx context.Context, spec CommandSpec) (CommandResult, error)
 }
 
+// StreamingCommandRunner is an optional extension of CommandRunner that streams
+// subprocess stdout to consumeStdout instead of buffering all stdout bytes in RAM.
+type StreamingCommandRunner interface {
+	RunStream(ctx context.Context, spec CommandSpec, consumeStdout func(io.Reader) error) (CommandResult, error)
+}
+
 // OSRunner executes subprocesses using os/exec with allowlisted environments,
 // bounded output buffers, timeouts, and OS child-tree termination.
 type OSRunner struct {
@@ -168,18 +180,7 @@ func (r *OSRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, er
 		return CommandResult{}, err
 	}
 
-	timeout := spec.Timeout
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-	maxStdout := spec.MaxStdoutBytes
-	if maxStdout <= 0 {
-		maxStdout = DefaultMaxStdoutBytes
-	}
-	maxStderr := spec.MaxStderrBytes
-	if maxStderr <= 0 {
-		maxStderr = DefaultMaxStderrBytes
-	}
+	timeout, maxStdout, maxStderr := normalizeSpecLimits(spec)
 
 	env, err := buildSafeEnv(os.Environ(), spec.EnvOverrides, runtime.GOOS)
 	if err != nil {
@@ -212,31 +213,7 @@ func (r *OSRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, er
 
 	startTime := r.clock.Now()
 	if err := cmd.Start(); err != nil {
-		res := CommandResult{Duration: r.clock.Now().Sub(startTime)}
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			res.TimedOut = true
-			res.ExitCode = -1
-			return res, domain.WrapError(
-				domain.ErrTimeout,
-				fmt.Sprintf("command %q timed out before start after %s", binaryBaseName(spec.Binary), timeout),
-				"Check for hung hardware/ports or increase the command timeout if appropriate.",
-				runCtx.Err(),
-			)
-		}
-		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-			return res, domain.WrapError(
-				domain.ErrCLINotFound,
-				fmt.Sprintf("executable %q not found", spec.Binary),
-				"Verify that the binary is installed and available on PATH.",
-				err,
-			)
-		}
-		return res, domain.WrapError(
-			domain.ErrInternal,
-			fmt.Sprintf("failed to start executable %q", spec.Binary),
-			"Verify executable permissions and path validity.",
-			err,
-		)
+		return r.handleStartError(spec, timeout, runCtx, startTime, err)
 	}
 
 	if attachErr := afterStart(cmd); attachErr != nil {
@@ -303,6 +280,276 @@ func (r *OSRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, er
 	}
 
 	return res, nil
+}
+
+// RunStream executes spec directly via exec.CommandContext (never through a shell)
+// and streams stdout to consumeStdout instead of buffering all stdout bytes in RAM.
+// It enforces MaxStdoutBytes as a hard streamed cap while teeing the first 64 KiB
+// into CommandResult.Stdout for non-zero exit diagnostics.
+func (r *OSRunner) RunStream(ctx context.Context, spec CommandSpec, consumeStdout func(io.Reader) error) (CommandResult, error) {
+	if consumeStdout == nil {
+		return CommandResult{}, domain.NewError(
+			domain.ErrValidation,
+			"stdout stream consumer must not be nil",
+			"Provide a non-nil consumeStdout callback or use Run for buffered execution.",
+		)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateSpec(spec); err != nil {
+		return CommandResult{}, err
+	}
+
+	timeout, maxStdout, maxStderr := normalizeSpecLimits(spec)
+
+	env, err := buildSafeEnv(os.Environ(), spec.EnvOverrides, runtime.GOOS)
+	if err != nil {
+		return CommandResult{}, err
+	}
+
+	// Separate timeoutCtx from execCtx so internal aborts (truncation or consumer error)
+	// remain distinguishable from real timeouts and caller cancellations.
+	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, timeout)
+	defer cancelTimeout()
+	execCtx, cancelExec := context.WithCancel(timeoutCtx)
+	defer cancelExec()
+
+	stderrBuf := NewLimitedBuffer(maxStderr)
+	prefixCap := streamErrorPrefixCap
+	if maxStdout < prefixCap {
+		prefixCap = maxStdout
+	}
+	stdoutPrefix := NewLimitedBuffer(prefixCap)
+
+	cmd := exec.CommandContext(execCtx, spec.Binary, spec.Args...)
+	cmd.Dir = spec.Dir
+	cmd.Env = env
+	cmd.Stdin = nil
+	cmd.Stderr = stderrBuf
+
+	stdoutPipe, pipeErr := cmd.StdoutPipe()
+	if pipeErr != nil {
+		return CommandResult{}, domain.WrapError(
+			domain.ErrInternal,
+			fmt.Sprintf("failed to create stdout pipe for %q", binaryBaseName(spec.Binary)),
+			"",
+			pipeErr,
+		)
+	}
+
+	afterStart, cleanup, treeErr := setupProcessTree(cmd)
+	if treeErr != nil {
+		_ = stdoutPipe.Close()
+		return CommandResult{}, domain.WrapError(
+			domain.ErrInternal,
+			fmt.Sprintf("failed to initialize process-tree isolation for %q", binaryBaseName(spec.Binary)),
+			"",
+			treeErr,
+		)
+	}
+	defer cleanup()
+
+	startTime := r.clock.Now()
+	if err := cmd.Start(); err != nil {
+		_ = stdoutPipe.Close()
+		return r.handleStartError(spec, timeout, timeoutCtx, startTime, err)
+	}
+
+	if attachErr := afterStart(cmd); attachErr != nil {
+		_ = stdoutPipe.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		cleanup()
+		return CommandResult{
+			Duration: r.clock.Now().Sub(startTime),
+			ExitCode: -1,
+		}, domain.WrapError(
+			domain.ErrInternal,
+			fmt.Sprintf("failed to bind subprocess %q to process-tree cleanup", binaryBaseName(spec.Binary)),
+			"",
+			attachErr,
+		)
+	}
+
+	limitedReader := &limitedStreamReader{
+		r:      stdoutPipe,
+		limit:  int64(maxStdout),
+		prefix: stdoutPrefix,
+	}
+
+	abortSubprocess := func() {
+		_ = stdoutPipe.Close()
+		cancelExec()
+		cleanup()
+	}
+
+	abortedForConsumeErr := false
+	consumeErr := consumeStdout(limitedReader)
+	if limitedReader.truncated {
+		abortSubprocess()
+	} else if consumeErr != nil {
+		// Drain briefly so short non-zero exit outputs reach EOF and cmd.Wait()
+		// captures the real exit code and stderr.
+		n, drainErr := io.Copy(io.Discard, io.LimitReader(limitedReader, streamErrorDrainCap+1))
+		if limitedReader.truncated {
+			abortSubprocess()
+		} else if n > streamErrorDrainCap || drainErr != nil {
+			abortedForConsumeErr = true
+			abortSubprocess()
+		}
+	} else {
+		// Drain trailing bytes so producers don't hit SIGPIPE on trailing whitespace
+		// and post-JSON overflow still trips limitedReader.truncated.
+		if _, drainErr := io.Copy(io.Discard, limitedReader); limitedReader.truncated || drainErr != nil {
+			abortSubprocess()
+		}
+	}
+
+	waitErr := cmd.Wait()
+	cleanup()
+
+	res := CommandResult{
+		Stdout:          stdoutPrefix.TakeBytes(),
+		Stderr:          stderrBuf.TakeBytes(),
+		Duration:        r.clock.Now().Sub(startTime),
+		StdoutTruncated: limitedReader.truncated,
+		StderrTruncated: stderrBuf.Truncated(),
+	}
+
+	if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
+		res.TimedOut = true
+		res.ExitCode = -1
+		return res, domain.WrapError(
+			domain.ErrTimeout,
+			fmt.Sprintf("command %q timed out after %s", binaryBaseName(spec.Binary), timeout),
+			"Check for hung hardware/ports or increase the command timeout if appropriate.",
+			timeoutCtx.Err(),
+		)
+	}
+	if ctx.Err() != nil {
+		res.ExitCode = -1
+		return res, domain.WrapError(
+			domain.ErrInternal,
+			fmt.Sprintf("command %q canceled", binaryBaseName(spec.Binary)),
+			"",
+			ctx.Err(),
+		)
+	}
+	if limitedReader.truncated {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			res.ExitCode = exitErr.ExitCode()
+		}
+		return res, nil
+	}
+	if abortedForConsumeErr && consumeErr != nil {
+		return res, consumeErr
+	}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			res.ExitCode = exitErr.ExitCode()
+			return res, nil
+		}
+		res.ExitCode = -1
+		return res, domain.WrapError(
+			domain.ErrInternal,
+			fmt.Sprintf("command %q failed unexpectedly", binaryBaseName(spec.Binary)),
+			"",
+			waitErr,
+		)
+	}
+	if consumeErr != nil {
+		return res, consumeErr
+	}
+	return res, nil
+}
+
+func normalizeSpecLimits(spec CommandSpec) (timeout time.Duration, maxStdout int, maxStderr int) {
+	timeout = spec.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	maxStdout = spec.MaxStdoutBytes
+	if maxStdout <= 0 {
+		maxStdout = DefaultMaxStdoutBytes
+	}
+	maxStderr = spec.MaxStderrBytes
+	if maxStderr <= 0 {
+		maxStderr = DefaultMaxStderrBytes
+	}
+	return timeout, maxStdout, maxStderr
+}
+
+func (r *OSRunner) handleStartError(spec CommandSpec, timeout time.Duration, timeoutCtx context.Context, startTime time.Time, err error) (CommandResult, error) {
+	res := CommandResult{Duration: r.clock.Now().Sub(startTime)}
+	if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
+		res.TimedOut = true
+		res.ExitCode = -1
+		return res, domain.WrapError(
+			domain.ErrTimeout,
+			fmt.Sprintf("command %q timed out before start after %s", binaryBaseName(spec.Binary), timeout),
+			"Check for hung hardware/ports or increase the command timeout if appropriate.",
+			timeoutCtx.Err(),
+		)
+	}
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return res, domain.WrapError(
+			domain.ErrCLINotFound,
+			fmt.Sprintf("executable %q not found", spec.Binary),
+			"Verify that the binary is installed and available on PATH.",
+			err,
+		)
+	}
+	return res, domain.WrapError(
+		domain.ErrInternal,
+		fmt.Sprintf("failed to start executable %q", spec.Binary),
+		"Verify executable permissions and path validity.",
+		err,
+	)
+}
+
+type limitedStreamReader struct {
+	r         io.Reader
+	limit     int64
+	read      int64
+	truncated bool
+	prefix    *LimitedBuffer
+}
+
+func (l *limitedStreamReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	remaining := l.limit - l.read
+	if remaining < 0 {
+		l.truncated = true
+		return 0, errStreamLimitExceeded
+	}
+	if remaining == 0 {
+		// Probe 1 byte past the cap to distinguish exact-limit EOF from overflow.
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			l.truncated = true
+			return 0, errStreamLimitExceeded
+		}
+		return 0, err
+	}
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+	n, err := l.r.Read(p)
+	if n > 0 {
+		l.read += int64(n)
+		if l.prefix != nil {
+			_, _ = l.prefix.Write(p[:n])
+		}
+	}
+	return n, err
 }
 
 // ValidateBinarySafety rejects empty, whitespace-padded, control-character,
