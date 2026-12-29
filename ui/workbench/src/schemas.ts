@@ -257,7 +257,7 @@ export function classifyToolPayload(raw: unknown): ClassifiedPayload {
 
 /**
  * Strictly validates that a frame URI is a local RFC 8089 file:/// URI without
- * control characters, fragments, queries, or four-slash UNC forms.
+ * control characters, backslashes, fragments, queries, or four-slash UNC forms.
  */
 export function isSafeWorkspaceFileURI(uri: string): boolean {
   if (typeof uri !== "string" || !uri.startsWith("file:///")) {
@@ -266,7 +266,10 @@ export function isSafeWorkspaceFileURI(uri: string): boolean {
   if (uri.startsWith("file:////")) {
     return false;
   }
-  if (uri.includes("#") || uri.includes("?")) {
+  if (uri.includes("#") || uri.includes("?") || uri.includes("\\")) {
+    return false;
+  }
+  if (/%(?:0[0-9a-f]|1[0-9a-f]|5c|7f)/i.test(uri)) {
     return false;
   }
   for (let i = 0; i < uri.length; i++) {
@@ -278,7 +281,7 @@ export function isSafeWorkspaceFileURI(uri: string): boolean {
   return uri.length > "file:///".length;
 }
 
-function safeIdent(value: string | undefined, maxLen = 96): string {
+export function safeIdent(value: string | undefined, maxLen = 96): string {
   if (!value) return "";
   let cleaned = "";
   for (let i = 0; i < value.length && cleaned.length < maxLen; i++) {

@@ -16,7 +16,7 @@ export interface CrashViewProps {
   onLoadDemo: () => void;
 }
 
-function freshnessBadge(freshness: string | undefined): HTMLElement | null {
+function freshnessPill(freshness: string | undefined): HTMLElement | null {
   if (!freshness) return null;
   const cls =
     freshness === "fresh"
@@ -24,7 +24,14 @@ function freshnessBadge(freshness: string | undefined): HTMLElement | null {
       : freshness.startsWith("stale")
         ? "badge badge-critical"
         : "badge badge-warn";
-  return el("span", { className: cls, text: freshness.replaceAll("_", " ") });
+  const label = freshness.replaceAll("_", " ");
+  return el("span", { className: cls, text: label.charAt(0).toUpperCase() + label.slice(1) });
+}
+
+function formatCrashTypeLabel(rawType: string): string {
+  return rawType
+    .replaceAll("_", " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 export function renderCrashView(props: CrashViewProps): HTMLElement {
@@ -55,23 +62,39 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
     }
   }
 
-  // Summary card
+  const faultLabel =
+    crash.crash.registers?.EXCVADDR || crash.crash.arch.toLowerCase().includes("xtensa")
+      ? "EXCVADDR"
+      : "Fault";
+
+  // Crash Hero Bento Card with 3px semantic crimson left accent edge
   stack.appendChild(
     el(
       "section",
-      { className: "panel" },
+      { className: "panel crash-hero" },
       el(
         "div",
-        { className: "panel-header" },
+        { className: "crash-hero-top" },
         el(
           "div",
-          { className: "crash-badges" },
-          el("span", { className: "badge badge-critical", text: crash.crash.type.replaceAll("_", " ") }),
-          el("span", { className: "badge mono", text: crash.crash.chip_hint || crash.crash.arch }),
-          crash.symbolicated
-            ? el("span", { className: "badge badge-ok", text: "symbolicated" })
-            : el("span", { className: "badge badge-warn", text: "parse-only" }),
-          freshnessBadge(crash.freshness),
+          { className: "crash-hero-head-left" },
+          el("h2", {
+            className: "crash-hero-title",
+            text:
+              crash.crash.exception_reason ||
+              formatCrashTypeLabel(crash.crash.type) ||
+              "Embedded runtime crash",
+          }),
+          el(
+            "div",
+            { className: "crash-badges" },
+            el("span", { className: "badge badge-critical", text: formatCrashTypeLabel(crash.crash.type) }),
+            el("span", { className: "badge mono", text: crash.crash.chip_hint || crash.crash.arch }),
+            crash.symbolicated
+              ? el("span", { className: "badge badge-ok", text: "Symbolicated" })
+              : el("span", { className: "badge badge-warn", text: "Parse-only" }),
+            freshnessPill(crash.freshness),
+          ),
         ),
         props.canSendMessage
           ? el("button", {
@@ -82,97 +105,56 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
             })
           : null,
       ),
+      crash.crash.exception_detail
+        ? el("p", { className: "crash-detail", text: crash.crash.exception_detail })
+        : null,
       el(
         "div",
-        { className: "panel-body" },
-        el("p", {
-          className: "crash-reason",
-          text:
-            crash.crash.exception_reason ||
-            crash.crash.type.replaceAll("_", " ") ||
-            "Embedded runtime crash",
-        }),
-        crash.crash.exception_detail
-          ? el("p", { className: "crash-detail", text: crash.crash.exception_detail })
+        { className: "meta-row" },
+        crash.crash.core_id !== undefined
+          ? el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: "Core" }), el("span", { className: "mono", text: String(crash.crash.core_id) }))
           : null,
-        el(
-          "div",
-          { className: "meta-row", style: { marginTop: "8px" } },
-          el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: "Source:" }), el("span", { className: "mono", text: crash.source })),
-          crash.crash.core_id !== undefined
-            ? el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: "Core:" }), el("span", { className: "mono", text: String(crash.crash.core_id) }))
-            : null,
-          crash.crash.pc
-            ? el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: "PC:" }), el("span", { className: "mono", text: crash.crash.pc }))
-            : null,
-          crash.crash.fault_addr
-            ? el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: "Fault:" }), el("span", { className: "mono", text: crash.crash.fault_addr }))
-            : null,
-        ),
+        crash.crash.pc
+          ? el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: "PC" }), el("span", { className: "mono", text: crash.crash.pc }))
+          : null,
+        crash.crash.fault_addr
+          ? el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: faultLabel }), el("span", { className: "mono", text: crash.crash.fault_addr }))
+          : null,
+        el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: "Source" }), el("span", { className: "mono", text: crash.source })),
       ),
-      crash.hint ? el("div", { className: "hint-box", text: crash.hint }) : null,
+      crash.hint ? el("div", { className: "crash-hint-strip", text: crash.hint }) : null,
     ),
   );
 
-  // Registers grid
-  const regEntries = Object.entries(crash.crash.registers ?? {});
-  if (regEntries.length > 0) {
-    stack.appendChild(
-      el(
-        "section",
-        { className: "panel" },
-        el(
-          "div",
-          { className: "panel-header" },
-          el("h2", { className: "panel-title", text: "Registers" }),
-          el("span", { className: "badge mono", text: String(regEntries.length) }),
-        ),
-        el(
-          "div",
-          { className: "panel-body" },
+  // Build call stack card
+  const frames = crash.frames ?? [];
+  const callStackCard =
+    frames.length > 0
+      ? el(
+          "section",
+          { className: "panel" },
           el(
             "div",
-            { className: "reg-grid" },
-            ...regEntries.map(([name, val]) =>
-              el(
-                "div",
-                { className: "reg-cell mono" },
-                el("span", { className: "reg-name", text: name }),
-                el("span", { className: "reg-val", text: val }),
-              ),
-            ),
+            { className: "panel-header" },
+            el("h2", { className: "panel-title", text: "Call Stack" }),
+            el("span", { className: "panel-meta mono", text: `${frames.length} frame${frames.length === 1 ? "" : "s"}` }),
           ),
-        ),
-      ),
-    );
-  }
-
-  // Stack frames
-  const frames = crash.frames ?? [];
-  if (frames.length > 0) {
-    stack.appendChild(
-      el(
-        "section",
-        { className: "panel" },
-        el(
-          "div",
-          { className: "panel-header" },
-          el("h2", { className: "panel-title", text: "Backtrace" }),
-          el("span", { className: "badge mono", text: `${frames.length} frame(s)` }),
-        ),
-        el(
-          "div",
-          { className: "panel-body-tight" },
           el(
             "div",
             { className: "frame-list" },
             ...frames.map((f) => {
               const wsRef = wsFrameByIdx.get(f.index);
+              const isFault = f.index === 0;
               const locLabel = f.file && f.file !== "??" ? `${f.file}:${f.line}` : "unresolved symbol";
               return el(
                 "div",
-                { className: "frame-row" },
-                el("span", { className: "frame-idx mono", text: `#${f.index}` }),
+                { className: `frame-row${isFault ? " frame-row-fault" : ""}` },
+                el(
+                  "span",
+                  { className: "frame-idx mono" },
+                  isFault ? el("span", { className: "frame-fault-dot", attrs: { "aria-hidden": "true" } }) : null,
+                  `#${f.index}`,
+                ),
                 el(
                   "div",
                   { className: "frame-main" },
@@ -183,21 +165,71 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
                     el("span", { className: "frame-addr mono", text: f.address }),
                   ),
                   wsRef
-                    ? el(
-                        "button",
-                        {
-                          className: "frame-link",
-                          attrs: {
-                            type: "button",
-                            title: `Open ${wsRef.file}:${wsRef.line} in editor`,
+                    ? (() => {
+                        const slashIdx = Math.max(
+                          wsRef.file.lastIndexOf("/"),
+                          wsRef.file.lastIndexOf("\\"),
+                        );
+                        const dir = slashIdx >= 0 ? wsRef.file.slice(0, slashIdx + 1) : "";
+                        const base = slashIdx >= 0 ? wsRef.file.slice(slashIdx + 1) : wsRef.file;
+                        return el(
+                          "button",
+                          {
+                            className: "frame-link",
+                            attrs: {
+                              type: "button",
+                              title: `Open ${wsRef.file}:${wsRef.line} in editor`,
+                            },
+                            on: { click: () => props.onOpenFile(wsRef) },
                           },
-                          on: { click: () => props.onOpenFile(wsRef) },
-                        },
-                        `${wsRef.file}:${wsRef.line}`,
-                        iconExternalLink(),
-                      )
+                          el(
+                            "span",
+                            { className: "frame-link-text" },
+                            dir ? el("span", { text: dir }) : null,
+                            el("span", {
+                              className: "frame-file-base",
+                              text: `${base}:${wsRef.line}`,
+                            }),
+                          ),
+                          iconExternalLink(),
+                        );
+                      })()
                     : el("span", { className: "frame-loc mono", text: locLabel }),
                 ),
+              );
+            }),
+          ),
+        )
+      : null;
+
+  // Build side column cards (CPU Registers + Raw Panic Excerpt)
+  const sideCards: HTMLElement[] = [];
+  const regEntries = Object.entries(crash.crash.registers ?? {});
+  if (regEntries.length > 0) {
+    sideCards.push(
+      el(
+        "section",
+        { className: "panel" },
+        el(
+          "div",
+          { className: "panel-header" },
+          el("h2", { className: "panel-title", text: "CPU Registers" }),
+          el("span", { className: "panel-meta mono", text: String(regEntries.length) }),
+        ),
+        el(
+          "div",
+          { className: "panel-body" },
+          el(
+            "div",
+            { className: "reg-grid" },
+            ...regEntries.map(([name, val]) => {
+              const upper = name.toUpperCase();
+              const isHighlighted = upper === "PC" || upper === "EXCVADDR";
+              return el(
+                "div",
+                { className: `reg-cell mono${isHighlighted ? " reg-cell-highlight" : ""}` },
+                el("span", { className: "reg-name", text: name }),
+                el("span", { className: "reg-val", text: val }),
               );
             }),
           ),
@@ -206,16 +238,38 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
     );
   }
 
-  // Raw excerpt (bounded, strictly rendered via textContent)
   if (crash.crash.raw_excerpt) {
-    stack.appendChild(
+    sideCards.push(
       el(
         "section",
         { className: "panel" },
-        el("div", { className: "panel-header" }, el("h2", { className: "panel-title", text: "Raw Excerpt" })),
-        el("pre", { className: "raw-pre mono", text: crash.crash.raw_excerpt }),
+        el(
+          "div",
+          { className: "panel-header" },
+          el("h2", { className: "panel-title", text: "Raw Panic Excerpt" }),
+        ),
+        el(
+          "div",
+          { className: "panel-body-pre" },
+          el("pre", { className: "raw-pre mono", text: crash.crash.raw_excerpt }),
+        ),
       ),
     );
+  }
+
+  if (callStackCard && sideCards.length > 0) {
+    stack.appendChild(
+      el(
+        "div",
+        { className: "debugger-split" },
+        callStackCard,
+        el("div", { className: "debugger-side" }, ...sideCards),
+      ),
+    );
+  } else if (callStackCard) {
+    stack.appendChild(callStackCard);
+  } else if (sideCards.length > 0) {
+    stack.appendChild(el("div", { className: "debugger-side" }, ...sideCards));
   }
 
   return stack;

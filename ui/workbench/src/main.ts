@@ -13,6 +13,7 @@ import {
   classifyToolPayload,
   isSafeWorkspaceFileURI,
   memorySnapshotToBuildSummary,
+  safeIdent,
   type CrashDecodeOutput,
   type EnrichedPort,
   type EnvironmentCheck,
@@ -154,10 +155,10 @@ function syncModelContext(tab: TabKey): void {
     state.builds.find((b) => b.build_id === state.selectedBuildID) ?? state.builds[0];
   const lines = [`Arduino Workbench active view: ${tab}`, `Mode: ${state.demo ? "demo" : "live"}`];
   if (activeBuild) {
-    lines.push(`Selected build FQBN: ${activeBuild.fqbn}`);
+    lines.push(`Selected build FQBN: ${safeIdent(activeBuild.fqbn, 128)}`);
   }
   if (state.lastCrash) {
-    lines.push(`Last crash type: ${state.lastCrash.crash.type}`);
+    lines.push(`Last crash type: ${safeIdent(state.lastCrash.crash.type, 48)}`);
   }
   void app
     .updateModelContext({
@@ -279,66 +280,7 @@ async function handleOpenFile(frame: WorkspaceFrameRef): Promise<void> {
   }
 }
 
-function renderTopbar(): HTMLElement {
-  const modeLabel = state.demo ? "Demo" : state.connected ? "Live" : "Offline";
-  const modeClass = state.demo
-    ? "badge badge-accent"
-    : state.connected
-      ? "badge badge-ok"
-      : "badge";
-
-  return el(
-    "header",
-    { className: "topbar" },
-    el(
-      "div",
-      { className: "brand" },
-      el("span", { className: "brand-icon" }, iconChip()),
-      el("h1", { className: "brand-title", text: "Arduino Workbench" }),
-      el("span", { className: modeClass }, el("span", { className: "status-dot" }), modeLabel),
-    ),
-    el(
-      "div",
-      { className: "topbar-actions" },
-      el(
-        "button",
-        {
-          className: `btn${state.demo ? " btn-active" : ""}`,
-          attrs: {
-            type: "button",
-            disabled: state.loading || !state.canCallServerTools,
-          },
-          on: {
-            click: () => {
-              if (state.demo) {
-                void handleRefresh();
-              } else {
-                void handleLoadDemo();
-              }
-            },
-          },
-        },
-        state.demo ? "Exit Demo" : "Demo Data",
-      ),
-      el(
-        "button",
-        {
-          className: "btn",
-          attrs: {
-            type: "button",
-            disabled: state.loading || !state.canCallServerTools,
-            "aria-label": "Refresh workbench snapshot",
-          },
-          on: { click: () => void handleRefresh() },
-        },
-        iconRefresh(),
-        state.loading ? "Refreshing…" : "Refresh",
-      ),
-    ),
-  );
-}
-
-function renderTabs(): HTMLElement {
+function renderSegmentedControl(): HTMLElement {
   const tabs: Array<{ key: TabKey; label: string; count?: number }> = [
     { key: "doctor", label: "Doctor", count: state.ports.length || undefined },
     { key: "memory", label: "Memory", count: state.builds.length || undefined },
@@ -347,7 +289,7 @@ function renderTabs(): HTMLElement {
 
   return el(
     "nav",
-    { className: "tabs", attrs: { role: "tablist", "aria-label": "Workbench views" } },
+    { className: "segmented", attrs: { role: "tablist", "aria-label": "Workbench views" } },
     ...tabs.map((t) =>
       el(
         "button",
@@ -374,10 +316,75 @@ function renderTabs(): HTMLElement {
   );
 }
 
+function renderToolbar(): HTMLElement {
+  const modeLabel = state.demo ? "Demo" : state.connected ? "Live" : "Offline";
+  const modeStatus = state.demo ? "demo" : state.connected ? "ok" : "offline";
+
+  return el(
+    "header",
+    { className: "toolbar" },
+    el(
+      "div",
+      { className: "brand" },
+      el("span", { className: "brand-icon" }, iconChip()),
+      el(
+        "div",
+        { className: "brand-copy" },
+        el("h1", { className: "brand-title", text: "Arduino Workbench" }),
+        el(
+          "span",
+          { className: "brand-status", attrs: { "data-status": modeStatus } },
+          el("span", { className: "status-dot" }),
+          modeLabel,
+        ),
+      ),
+    ),
+    renderSegmentedControl(),
+    el(
+      "div",
+      { className: "toolbar-actions" },
+      el(
+        "button",
+        {
+          className: `btn btn-tonal${state.demo ? " btn-active" : ""}`,
+          attrs: {
+            type: "button",
+            disabled: state.loading || !state.canCallServerTools,
+            "aria-label": state.demo ? "Exit demo mode" : "Load demo data",
+          },
+          on: {
+            click: () => {
+              if (state.demo) {
+                void handleRefresh();
+              } else {
+                void handleLoadDemo();
+              }
+            },
+          },
+        },
+        state.demo ? "Exit Demo" : "Demo",
+      ),
+      el(
+        "button",
+        {
+          className: "btn btn-tonal",
+          attrs: {
+            type: "button",
+            disabled: state.loading || !state.canCallServerTools,
+            "aria-label": "Refresh workbench snapshot",
+          },
+          on: { click: () => void handleRefresh() },
+        },
+        iconRefresh(),
+        state.loading ? "Refreshing…" : "Refresh",
+      ),
+    ),
+  );
+}
+
 function render(): void {
   const shell = el("div", { className: "shell" });
-  shell.appendChild(renderTopbar());
-  shell.appendChild(renderTabs());
+  shell.appendChild(renderToolbar());
 
   if (state.notice) {
     shell.appendChild(
@@ -422,12 +429,15 @@ function render(): void {
         libraries: state.libraries,
         filterQuery: state.filterQuery,
         onFilterChange: (q) => {
+          const prevInput = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
+          const selStart = prevInput?.selectionStart ?? q.length;
+          const selEnd = prevInput?.selectionEnd ?? selStart;
           state.filterQuery = q;
           render();
           const input = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
           if (input) {
             input.focus();
-            input.setSelectionRange(q.length, q.length);
+            input.setSelectionRange(Math.min(selStart, q.length), Math.min(selEnd, q.length));
           }
         },
         canSendMessage: state.canSendMessage,

@@ -10,6 +10,7 @@ import {
   buildMemorySummaryPrompt,
   classifyToolPayload,
   isSafeWorkspaceFileURI,
+  safeIdent,
   type CrashDecodeOutput,
   type EnvironmentCheck,
   type WorkbenchBuildSummary,
@@ -77,6 +78,21 @@ test("isSafeWorkspaceFileURI enforces local file:/// confinement", () => {
   assert.equal(isSafeWorkspaceFileURI("file:///tmp/a.ino?q=1"), false);
   assert.equal(isSafeWorkspaceFileURI("file:///tmp/a\n.ino"), false);
   assert.equal(isSafeWorkspaceFileURI("file:///tmp/a\x00.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///C:\\Users\\dev\\sketch.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///tmp/a%5cb.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///tmp/a%5Cb.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///tmp/a%00.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///tmp/a%0a.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///tmp/a%0D.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///tmp/a%1f.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///tmp/a%7f.ino"), false);
+  assert.equal(isSafeWorkspaceFileURI("file:///tmp/a%7F.ino"), false);
+});
+
+test("safeIdent strips control characters, backticks, and enforces maxLen", () => {
+  assert.equal(safeIdent(undefined), "");
+  assert.equal(safeIdent("  esp32:`test`\n\x00\x7fok  "), "esp32:testok");
+  assert.equal(safeIdent("abcdef", 4), "abcd");
 });
 
 test("sendMessage prompt builders interpolate only bounded structured identifiers", () => {
