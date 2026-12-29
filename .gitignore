@@ -37,6 +37,9 @@ desktop.ini
 *.bak
 tmp/
 
+# Frontend build dependencies (compiled bundle is committed in internal/webui/dist/)
+ui/workbench/node_modules/
+
 # Internal agent workflow & governance (local only)
 .agents/
 /AGENTS.md

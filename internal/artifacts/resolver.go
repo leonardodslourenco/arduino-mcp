@@ -1070,6 +1070,43 @@ func writeManifestAtomic(buildAbs, manifestPath string, manifest *BuildManifest)
 	return nil
 }
 
+// ReadManifestFromRoot safely reads and validates a build manifest JSON file from
+// relPath inside root using non-following, root-confined open semantics.
+// Returns os.ErrNotExist when the target file does not exist.
+func ReadManifestFromRoot(root *os.Root, relPath string) (*BuildManifest, error) {
+	if root == nil {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			"root handle must not be nil",
+			"Open the directory with os.OpenRoot before calling ReadManifestFromRoot.",
+		)
+	}
+	if relPath == "" || filepath.IsAbs(relPath) {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("build manifest relative path %q must be non-empty and relative", relPath),
+			"Provide a relative path inside the opened root.",
+		)
+	}
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] < 0x20 || relPath[i] == 0x7f {
+			return nil, domain.NewError(
+				domain.ErrValidation,
+				"build manifest relative path contains invalid control characters",
+				"Provide a clean relative path.",
+			)
+		}
+	}
+	m, found, err := readManifestFromRoot(root, relPath, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, os.ErrNotExist
+	}
+	return m, nil
+}
+
 // ReadManifest safely reads and validates .arduino-mcp-manifest.json from buildAbs
 // using root-confined open semantics and bounded reads.
 func ReadManifest(buildAbs string) (*BuildManifest, bool, error) {
@@ -1091,15 +1128,18 @@ func readManifest(buildAbs string) (*BuildManifest, bool, error) {
 		)
 	}
 	defer root.Close()
+	return readManifestFromRoot(root, ManifestFilename, manifestPath)
+}
 
-	linfo, err := root.Lstat(ManifestFilename)
+func readManifestFromRoot(root *os.Root, relPath, displayPath string) (*BuildManifest, bool, error) {
+	linfo, err := root.Lstat(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, domain.WrapError(
 			domain.ErrValidation,
-			fmt.Sprintf("failed to inspect build manifest %q", manifestPath),
+			fmt.Sprintf("failed to inspect build manifest %q", displayPath),
 			"Verify build directory permissions and manifest path.",
 			err,
 		)
@@ -1108,26 +1148,26 @@ func readManifest(buildAbs string) (*BuildManifest, bool, error) {
 	if mode&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		return nil, false, domain.NewError(
 			domain.ErrWorkspaceEscape,
-			fmt.Sprintf("build manifest path %q must not be a symlink or reparse point", manifestPath),
+			fmt.Sprintf("build manifest path %q must not be a symlink or reparse point", displayPath),
 			"Remove the symlink or junction at .arduino-mcp-manifest.json and recompile.",
 		)
 	}
 	if !mode.IsRegular() {
 		return nil, false, domain.NewError(
 			domain.ErrValidation,
-			fmt.Sprintf("build manifest path %q is not a regular file", manifestPath),
+			fmt.Sprintf("build manifest path %q is not a regular file", displayPath),
 			"Remove the non-regular entry at .arduino-mcp-manifest.json and recompile.",
 		)
 	}
 
-	f, err := fsguard.OpenRootRegularNoFollow(root, ManifestFilename)
+	f, err := fsguard.OpenRootRegularNoFollow(root, relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, domain.WrapError(
 			domain.ErrWorkspaceEscape,
-			fmt.Sprintf("build manifest path %q failed safe root-confined open", manifestPath),
+			fmt.Sprintf("build manifest path %q failed safe root-confined open", displayPath),
 			"Ensure .arduino-mcp-manifest.json is a regular file and not a symlink or reparse point.",
 			err,
 		)
@@ -1141,14 +1181,14 @@ func readManifest(buildAbs string) (*BuildManifest, bool, error) {
 	if !finfo.Mode().IsRegular() {
 		return nil, false, domain.NewError(
 			domain.ErrValidation,
-			fmt.Sprintf("build manifest path %q is not a regular file", manifestPath),
+			fmt.Sprintf("build manifest path %q is not a regular file", displayPath),
 			"Remove the non-regular entry at .arduino-mcp-manifest.json and recompile.",
 		)
 	}
 	if !os.SameFile(linfo, finfo) {
 		return nil, false, domain.NewError(
 			domain.ErrWorkspaceEscape,
-			fmt.Sprintf("build manifest path %q changed while opening", manifestPath),
+			fmt.Sprintf("build manifest path %q changed while opening", displayPath),
 			"Ensure no concurrent process replaces .arduino-mcp-manifest.json during resolution.",
 		)
 	}

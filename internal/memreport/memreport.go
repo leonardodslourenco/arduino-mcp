@@ -480,6 +480,43 @@ func validateSnapshotPathEntry(snapPath string) (bool, error) {
 	return true, nil
 }
 
+// ReadSnapshotFromRoot safely reads and validates a persisted memory snapshot JSON
+// file from relPath inside root using non-following, root-confined open semantics.
+// Returns os.ErrNotExist when the target file does not exist.
+func ReadSnapshotFromRoot(root *os.Root, relPath string) (*Snapshot, error) {
+	if root == nil {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			"root handle must not be nil",
+			"Open the directory with os.OpenRoot before calling ReadSnapshotFromRoot.",
+		)
+	}
+	if relPath == "" || filepath.IsAbs(relPath) {
+		return nil, domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("memory snapshot relative path %q must be non-empty and relative", relPath),
+			"Provide a relative path inside the opened root.",
+		)
+	}
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] < 0x20 || relPath[i] == 0x7f {
+			return nil, domain.NewError(
+				domain.ErrValidation,
+				"memory snapshot relative path contains invalid control characters",
+				"Provide a clean relative path.",
+			)
+		}
+	}
+	snap, found, err := readSnapshotFromRoot(root, relPath, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, os.ErrNotExist
+	}
+	return snap, nil
+}
+
 func readSnapshot(buildAbs string) (*Snapshot, bool, error) {
 	snapPath := filepath.Join(buildAbs, SnapshotFilename)
 	root, err := os.OpenRoot(buildAbs)
@@ -495,15 +532,18 @@ func readSnapshot(buildAbs string) (*Snapshot, bool, error) {
 		)
 	}
 	defer root.Close()
+	return readSnapshotFromRoot(root, SnapshotFilename, snapPath)
+}
 
-	linfo, err := root.Lstat(SnapshotFilename)
+func readSnapshotFromRoot(root *os.Root, relPath, displayPath string) (*Snapshot, bool, error) {
+	linfo, err := root.Lstat(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, domain.WrapError(
 			domain.ErrValidation,
-			fmt.Sprintf("failed to inspect memory snapshot path %q", snapPath),
+			fmt.Sprintf("failed to inspect memory snapshot path %q", displayPath),
 			"Verify build directory permissions.",
 			err,
 		)
@@ -512,26 +552,26 @@ func readSnapshot(buildAbs string) (*Snapshot, bool, error) {
 	if mode&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		return nil, false, domain.NewError(
 			domain.ErrWorkspaceEscape,
-			fmt.Sprintf("memory snapshot path %q must not be a symlink or reparse point", snapPath),
+			fmt.Sprintf("memory snapshot path %q must not be a symlink or reparse point", displayPath),
 			"Remove the symlink or junction at .arduino-mcp-memory.json and recompile.",
 		)
 	}
 	if !mode.IsRegular() {
 		return nil, false, domain.NewError(
 			domain.ErrValidation,
-			fmt.Sprintf("memory snapshot path %q is not a regular file", snapPath),
+			fmt.Sprintf("memory snapshot path %q is not a regular file", displayPath),
 			"Remove the non-regular entry at .arduino-mcp-memory.json and recompile.",
 		)
 	}
 
-	f, err := openRootRegularNoFollow(root, SnapshotFilename)
+	f, err := fsguard.OpenRootRegularNoFollow(root, relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, domain.WrapError(
 			domain.ErrWorkspaceEscape,
-			fmt.Sprintf("memory snapshot path %q failed safe root-confined open", snapPath),
+			fmt.Sprintf("memory snapshot path %q failed safe root-confined open", displayPath),
 			"Ensure .arduino-mcp-memory.json is a regular file and not a symlink or reparse point.",
 			err,
 		)
@@ -545,14 +585,14 @@ func readSnapshot(buildAbs string) (*Snapshot, bool, error) {
 	if !finfo.Mode().IsRegular() {
 		return nil, false, domain.NewError(
 			domain.ErrValidation,
-			fmt.Sprintf("memory snapshot path %q is not a regular file", snapPath),
+			fmt.Sprintf("memory snapshot path %q is not a regular file", displayPath),
 			"Remove the non-regular entry at .arduino-mcp-memory.json and recompile.",
 		)
 	}
 	if !os.SameFile(linfo, finfo) {
 		return nil, false, domain.NewError(
 			domain.ErrWorkspaceEscape,
-			fmt.Sprintf("memory snapshot path %q changed while opening", snapPath),
+			fmt.Sprintf("memory snapshot path %q changed while opening", displayPath),
 			"Ensure no concurrent process replaces .arduino-mcp-memory.json during reads.",
 		)
 	}

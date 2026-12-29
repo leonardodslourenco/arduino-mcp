@@ -165,6 +165,121 @@ func parseFileURI(rawURI string, isWindows bool) (string, error) {
 	return cleaned, nil
 }
 
+// FormatFileURI strictly formats a local absolute filesystem path into a canonical
+// RFC 8089 file:// URI (the round-trip inverse of ParseFileURI).
+// Relative paths, control characters, UNC/device paths, Windows ADS colons, and
+// bare OS roots are rejected with ErrValidation.
+func FormatFileURI(absPath string) (string, error) {
+	return formatFileURI(absPath, runtime.GOOS == "windows")
+}
+
+func formatFileURI(absPath string, isWindows bool) (string, error) {
+	if absPath == "" {
+		return "", domain.NewError(
+			domain.ErrValidation,
+			"path must not be empty when formatting file URI",
+			"Provide a local absolute filesystem path.",
+		)
+	}
+	if hasInvalidPathChars(absPath) {
+		return "", domain.NewError(
+			domain.ErrValidation,
+			"path contains invalid control characters",
+			"Remove NUL or control characters from the path.",
+		)
+	}
+	if strings.HasPrefix(absPath, "//") || strings.HasPrefix(absPath, `\\`) || isUNCOrDevicePath(absPath) {
+		return "", domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("UNC and device paths are not allowed in file URI: %q", absPath),
+			"Use a local filesystem path.",
+		)
+	}
+
+	if isWindows {
+		if len(absPath) < 2 || !isASCIILetter(absPath[0]) || absPath[1] != ':' {
+			return "", domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("path %q must be an absolute Windows drive path", absPath),
+				"Use a full path such as C:\\path\\to\\file.",
+			)
+		}
+		if len(absPath) == 2 {
+			return "", domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("bare filesystem root %q is not permitted as a file URI", absPath),
+				"Provide a specific path beneath the drive root.",
+			)
+		}
+		if absPath[2] != '\\' && absPath[2] != '/' {
+			return "", domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("drive-relative path %q is not permitted", absPath),
+				"Use a full path such as C:\\path\\to\\file.",
+			)
+		}
+		if strings.ContainsRune(absPath[2:], ':') {
+			return "", domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("path %q contains an invalid ':' character", absPath),
+				"Alternate data streams and embedded colons are not permitted.",
+			)
+		}
+	} else {
+		if !strings.HasPrefix(absPath, "/") {
+			return "", domain.NewError(
+				domain.ErrValidation,
+				fmt.Sprintf("path %q must be absolute", absPath),
+				"Provide an absolute filesystem path starting with '/'.",
+			)
+		}
+	}
+
+	cleaned := cleanURIPath(absPath, isWindows)
+	if cleaned == "" || cleaned == "." {
+		return "", domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("path %q does not resolve to an absolute local path", absPath),
+			"Provide a valid absolute local filesystem path.",
+		)
+	}
+	if isBareFilesystemRootPath(cleaned, isWindows) {
+		return "", domain.NewError(
+			domain.ErrValidation,
+			fmt.Sprintf("bare filesystem root %q is not permitted as a file URI", cleaned),
+			"Provide a specific file or directory path rather than a filesystem or drive root.",
+		)
+	}
+
+	var b strings.Builder
+	b.WriteString("file:///")
+	if isWindows {
+		b.WriteString(cleaned[:2])
+		rest := cleaned[2:]
+		for _, seg := range strings.Split(rest, `\`) {
+			if seg == "" {
+				continue
+			}
+			b.WriteByte('/')
+			b.WriteString(url.PathEscape(seg))
+		}
+		return b.String(), nil
+	}
+
+	first := true
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == "" {
+			continue
+		}
+		if !first {
+			b.WriteByte('/')
+		}
+		first = false
+		b.WriteString(url.PathEscape(seg))
+	}
+	return b.String(), nil
+}
+
 func cleanURIPath(p string, isWindows bool) string {
 	if p == "" {
 		return ""

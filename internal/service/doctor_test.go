@@ -111,18 +111,26 @@ func (f *fakeCLI) Upload(ctx context.Context, req arduino.UploadRequest) (*ardui
 }
 
 type fakeCrashDecoder struct {
+	mu      sync.Mutex
 	lastReq crash.DecodeRequest
 	res     *crash.DecodeResult
 	err     error
 }
 
 func (f *fakeCrashDecoder) Decode(_ context.Context, req crash.DecodeRequest) (*crash.DecodeResult, error) {
+	f.mu.Lock()
 	f.lastReq = req
-	if f.err != nil {
-		return nil, f.err
-	}
+	err := f.err
+	var res *crash.DecodeResult
 	if f.res != nil {
-		return f.res, nil
+		res = cloneCrashDecodeOutput(&CrashDecodeOutput{DecodeResult: f.res}).DecodeResult
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if res != nil {
+		return res, nil
 	}
 	return &crash.DecodeResult{Symbolicated: true}, nil
 }

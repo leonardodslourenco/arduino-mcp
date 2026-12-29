@@ -616,3 +616,72 @@ func TestMemReport_RodataNegativeSectionsExtremePctAndTailFallback(t *testing.T)
 		t.Fatalf("ReadCached(regular file in extra root) err = %v, want VALIDATION_ERROR", err)
 	}
 }
+
+func TestReadSnapshotFromRoot(t *testing.T) {
+	ws := t.TempDir()
+	buildDir := filepath.Join(ws, "build")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validJSON := `{"schema_version":1,"fqbn":"esp32:esp32:esp32s3","flash":{"used_bytes":1000,"max_bytes":10000,"free_bytes":9000,"used_pct":10,"status":"ok","source":"sections"},"ram":{"used_bytes":200,"max_bytes":2000,"free_bytes":1800,"used_pct":10,"status":"ok","source":"sections"},"overall_status":"ok","warn_pct":80,"critical_pct":90}`
+	if err := os.WriteFile(filepath.Join(buildDir, SnapshotFilename), []byte(validJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	// Valid relative path inside root.
+	snap, err := ReadSnapshotFromRoot(root, filepath.Join("build", SnapshotFilename))
+	if err != nil {
+		t.Fatalf("ReadSnapshotFromRoot() unexpected error: %v", err)
+	}
+	if snap.FQBN != "esp32:esp32:esp32s3" || snap.Flash.UsedBytes != 1000 || snap.RAM.UsedBytes != 200 {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+
+	// Nil root rejected.
+	if _, err := ReadSnapshotFromRoot(nil, SnapshotFilename); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("ReadSnapshotFromRoot(nil) err = %v, want ErrValidation", err)
+	}
+
+	// Empty relPath rejected.
+	if _, err := ReadSnapshotFromRoot(root, ""); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("ReadSnapshotFromRoot(empty) err = %v, want ErrValidation", err)
+	}
+
+	// Missing file returns os.ErrNotExist.
+	if _, err := ReadSnapshotFromRoot(root, "missing.json"); !os.IsNotExist(err) && !strings.Contains(strings.ToLower(err.Error()), "not exist") && !strings.Contains(strings.ToLower(err.Error()), "cannot find") {
+		t.Fatalf("ReadSnapshotFromRoot(missing) err = %v, want os.ErrNotExist", err)
+	}
+
+	// Traversal outside root rejected.
+	if _, err := ReadSnapshotFromRoot(root, filepath.Join("..", "outside.json")); err == nil {
+		t.Fatalf("ReadSnapshotFromRoot(traversal) succeeded, want error")
+	}
+
+	// Directory rejected.
+	dirPath := filepath.Join(ws, "dir.json")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSnapshotFromRoot(root, "dir.json"); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("ReadSnapshotFromRoot(dir) err = %v, want ErrValidation", err)
+	}
+
+	// Symlink rejected (best-effort on Windows).
+	outside := t.TempDir()
+	extFile := filepath.Join(outside, "ext.json")
+	if err := os.WriteFile(extFile, []byte(validJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(ws, "link.json")
+	if err := os.Symlink(extFile, linkPath); err == nil {
+		if _, err := ReadSnapshotFromRoot(root, "link.json"); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+			t.Fatalf("ReadSnapshotFromRoot(symlink) err = %v, want ErrWorkspaceEscape", err)
+		}
+	}
+}

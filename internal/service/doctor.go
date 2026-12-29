@@ -69,6 +69,8 @@ type DoctorService struct {
 	metaCache          *metadataCache
 	buildLocks         *buildPathLocker
 	pkgLock            chan struct{}
+	lastCrashMu        sync.RWMutex
+	lastCrash          *CrashDecodeOutput
 }
 
 type buildLockEntry struct {
@@ -1511,9 +1513,20 @@ type CrashDecodeInput struct {
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Optional addr2line timeout in seconds (max 60)"`
 }
 
+// WorkspaceFrameRef identifies a symbolicated crash frame whose source file was
+// verified to exist inside an active workspace root.
+type WorkspaceFrameRef struct {
+	FrameIndex int    `json:"frame_index"`
+	File       string `json:"file"`
+	Line       int    `json:"line"`
+	Function   string `json:"function"`
+	FileURI    string `json:"file_uri"`
+}
+
 // CrashDecodeOutput wraps the crash decoder output with the log source used.
 type CrashDecodeOutput struct {
-	Source string `json:"source"`
+	Source          string              `json:"source"`
+	WorkspaceFrames []WorkspaceFrameRef `json:"workspace_frames,omitempty"`
 	*crash.DecodeResult
 }
 
@@ -1599,7 +1612,7 @@ func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		return &CrashDecodeOutput{
+		out := &CrashDecodeOutput{
 			Source: source,
 			DecodeResult: &crash.DecodeResult{
 				Crash:        *parsed,
@@ -1607,7 +1620,9 @@ func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*
 				Hint:         "Parse-only mode (sketch_path omitted): compile the sketch via sketch_compile and pass sketch_path to symbolicate backtrace addresses with addr2line.",
 				Warnings:     append([]string(nil), parsed.Warnings...),
 			},
-		}, nil
+		}
+		s.setLastCrash(out)
+		return cloneCrashDecodeOutput(out), nil
 	}
 
 	res, err := s.crash.Decode(ctx, crash.DecodeRequest{
@@ -1623,10 +1638,13 @@ func (s *DoctorService) CrashDecode(ctx context.Context, in CrashDecodeInput) (*
 	if err != nil {
 		return nil, err
 	}
-	return &CrashDecodeOutput{
-		Source:       source,
-		DecodeResult: res,
-	}, nil
+	out := &CrashDecodeOutput{
+		Source:          source,
+		WorkspaceFrames: s.resolveWorkspaceFrames(sketchAbs, res),
+		DecodeResult:    res,
+	}
+	s.setLastCrash(out)
+	return cloneCrashDecodeOutput(out), nil
 }
 
 // MemoryReportInput configures memory_report.

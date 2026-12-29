@@ -4,7 +4,7 @@
       <stop offset="0%" stop-color="#007C84"/>
       <stop offset="100%" stop-color="#00A5AD"/>
     </linearGradient>
-    <mask id="cut">
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
       <rect width="128" height="128" fill="white"/>
       <path d="M 53 73 C 56 70, 59 67, 62 64 C 65 61, 68 58, 71 55" fill="none" stroke="black" stroke-width="19" stroke-linecap="butt"/>
     </mask>

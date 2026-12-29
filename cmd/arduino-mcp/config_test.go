@@ -3,6 +3,7 @@ package main
 import (
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/leonardodslourenco/arduino-mcp/internal/arduino"
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 	"github.com/leonardodslourenco/arduino-mcp/internal/fsguard"
+	"github.com/leonardodslourenco/arduino-mcp/internal/webui"
 )
 
 func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
@@ -46,6 +48,9 @@ func TestLoadConfig_DefaultsAndOverrides(t *testing.T) {
 	}
 	if len(cfg.ExtraBuildRoots) != 0 {
 		t.Errorf("expected no ExtraBuildRoots, got %v", cfg.ExtraBuildRoots)
+	}
+	if cfg.UIProvider == nil || cfg.UIProvider.Source() != webui.SourceEmbedded {
+		t.Errorf("UIProvider = %v, want embedded provider", cfg.UIProvider)
 	}
 
 	// Custom valid overrides.
@@ -360,5 +365,44 @@ func TestLoadConfigWithFlags_WorkspacePrecedence(t *testing.T) {
 	}
 	if cfgSepOnly.WorkspaceSource != fsguard.WorkspaceSourceCWD || cfgSepOnly.WorkspacePinned || cfgSepOnly.Workspace != cwd {
 		t.Fatalf("unexpected sep-only env config: %+v", cfgSepOnly)
+	}
+}
+
+func TestLoadConfig_AppHTMLOverride(t *testing.T) {
+	ws := t.TempDir()
+	htmlPath := filepath.Join(ws, "custom.html")
+	if err := os.WriteFile(htmlPath, []byte("<!doctype html><html><body>ok</body></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := loadConfig(
+		func(k string) string {
+			if k == "ARDUINO_MCP_APP_HTML" {
+				return htmlPath
+			}
+			return ""
+		},
+		func() (string, error) { return ws, nil },
+	)
+	if err != nil {
+		t.Fatalf("loadConfig(valid ARDUINO_MCP_APP_HTML) error = %v", err)
+	}
+	if cfg.UIProvider == nil || cfg.UIProvider.Source() != webui.SourceOverride {
+		t.Fatalf("expected override UIProvider, got %v", cfg.UIProvider)
+	}
+
+	for _, bad := range []string{"http://example.com/a.html", filepath.Join(ws, "bad.txt"), filepath.Join(ws, "missing.html")} {
+		_, err := loadConfig(
+			func(k string) string {
+				if k == "ARDUINO_MCP_APP_HTML" {
+					return bad
+				}
+				return ""
+			},
+			func() (string, error) { return ws, nil },
+		)
+		if !domain.IsCode(err, domain.ErrValidation) {
+			t.Fatalf("loadConfig(ARDUINO_MCP_APP_HTML=%q) err = %v, want ErrValidation", bad, err)
+		}
 	}
 }

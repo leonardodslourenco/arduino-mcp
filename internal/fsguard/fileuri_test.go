@@ -142,3 +142,138 @@ func TestIsBareFilesystemRootPath(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatFileURI_UnixVectorsAndRoundTrip(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    string
+		want    string
+		wantErr bool
+	}{
+		{name: "simple path", path: "/tmp/sketches/blink.ino", want: "file:///tmp/sketches/blink.ino"},
+		{name: "trailing slash cleaned", path: "/tmp/sketches/", want: "file:///tmp/sketches"},
+		{name: "dotdot cleaned", path: "/tmp/a/../sketches/blink.ino", want: "file:///tmp/sketches/blink.ino"},
+		{name: "spaces and utf8 encoded", path: "/tmp/my sketches/café.ino", want: "file:///tmp/my%20sketches/caf%C3%A9.ino"},
+		{name: "hash query percent encoded safely", path: "/tmp/a#1/b?2/c%20d.ino", want: "file:///tmp/a%231/b%3F2/c%2520d.ino"},
+		{name: "empty rejected", path: "", wantErr: true},
+		{name: "relative rejected", path: "sketches/blink.ino", wantErr: true},
+		{name: "dot relative rejected", path: "./blink.ino", wantErr: true},
+		{name: "nul char rejected", path: "/tmp/a\x00b.ino", wantErr: true},
+		{name: "control char rejected", path: "/tmp/a\nb.ino", wantErr: true},
+		{name: "del char rejected", path: "/tmp/a\x7fb.ino", wantErr: true},
+		{name: "bare unix root rejected", path: "/", wantErr: true},
+		{name: "bare unix root via dotdot rejected", path: "/tmp/..", wantErr: true},
+		{name: "double slash unc rejected", path: "//server/share/file.ino", wantErr: true},
+		{name: "nt device prefix rejected", path: `\??\C:\Windows\foo`, wantErr: true},
+		{name: "win device prefix rejected", path: `\\.\COM5`, wantErr: true},
+		{name: "win extended prefix rejected", path: `\\?\C:\foo\bar.ino`, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := formatFileURI(tc.path, false)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("formatFileURI(%q, false) = %q, want error", tc.path, got)
+				}
+				if !domain.IsCode(err, domain.ErrValidation) {
+					t.Fatalf("formatFileURI(%q, false) error code = %v, want ErrValidation", tc.path, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("formatFileURI(%q, false) unexpected error: %v", tc.path, err)
+			}
+			if got != tc.want {
+				t.Fatalf("formatFileURI(%q, false) = %q, want %q", tc.path, got, tc.want)
+			}
+			roundTrip, err := parseFileURI(got, false)
+			if err != nil {
+				t.Fatalf("parseFileURI(%q, false) round-trip error: %v", got, err)
+			}
+			wantClean := cleanURIPath(tc.path, false)
+			if roundTrip != wantClean {
+				t.Fatalf("round-trip = %q, want %q", roundTrip, wantClean)
+			}
+		})
+	}
+}
+
+func TestFormatFileURI_WindowsVectorsAndRoundTrip(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    string
+		want    string
+		wantErr bool
+	}{
+		{name: "standard drive path", path: `C:\Users\dev\Arduino\blink.ino`, want: "file:///C:/Users/dev/Arduino/blink.ino"},
+		{name: "forward slashes accepted", path: "C:/Users/dev/Arduino/blink.ino", want: "file:///C:/Users/dev/Arduino/blink.ino"},
+		{name: "lowercase drive preserved", path: `c:\Users\dev\Arduino\`, want: "file:///c:/Users/dev/Arduino"},
+		{name: "spaces utf8 and reserved uri chars", path: `C:\Users\My Sketches\café#1\a?b%20c.ino`, want: "file:///C:/Users/My%20Sketches/caf%C3%A9%231/a%3Fb%2520c.ino"},
+		{name: "dotdot cleaned", path: `C:\Users\dev\..\prod\blink.ino`, want: "file:///C:/Users/prod/blink.ino"},
+		{name: "empty rejected", path: "", wantErr: true},
+		{name: "relative rejected", path: `Users\dev\blink.ino`, wantErr: true},
+		{name: "rooted without drive rejected", path: `\Users\dev\blink.ino`, wantErr: true},
+		{name: "drive relative rejected", path: `C:Users\dev\blink.ino`, wantErr: true},
+		{name: "bare drive root backslash rejected", path: `C:\`, wantErr: true},
+		{name: "bare drive root slash rejected", path: "C:/", wantErr: true},
+		{name: "bare drive root no slash rejected", path: "C:", wantErr: true},
+		{name: "bare drive root via dotdot rejected", path: `C:\Users\..`, wantErr: true},
+		{name: "unc path rejected", path: `\\server\share\blink.ino`, wantErr: true},
+		{name: "unc forward slash rejected", path: "//server/share/blink.ino", wantErr: true},
+		{name: "device path rejected", path: `\\.\COM5`, wantErr: true},
+		{name: "extended device path rejected", path: `\\?\C:\Users\dev\blink.ino`, wantErr: true},
+		{name: "nt prefix rejected", path: `\??\C:\Windows\foo`, wantErr: true},
+		{name: "ads colon rejected", path: `C:\Users\dev\blink.ino:stream`, wantErr: true},
+		{name: "nul char rejected", path: "C:\\Users\\dev\\a\x00b.ino", wantErr: true},
+		{name: "control char rejected", path: "C:\\Users\\dev\\a\rb.ino", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := formatFileURI(tc.path, true)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("formatFileURI(%q, true) = %q, want error", tc.path, got)
+				}
+				if !domain.IsCode(err, domain.ErrValidation) {
+					t.Fatalf("formatFileURI(%q, true) error code = %v, want ErrValidation", tc.path, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("formatFileURI(%q, true) unexpected error: %v", tc.path, err)
+			}
+			if got != tc.want {
+				t.Fatalf("formatFileURI(%q, true) = %q, want %q", tc.path, got, tc.want)
+			}
+			roundTrip, err := parseFileURI(got, true)
+			if err != nil {
+				t.Fatalf("parseFileURI(%q, true) round-trip error: %v", got, err)
+			}
+			wantClean := cleanURIPath(tc.path, true)
+			if roundTrip != wantClean {
+				t.Fatalf("round-trip = %q, want %q", roundTrip, wantClean)
+			}
+		})
+	}
+
+	// Verify exported wrapper compiles and round-trips on current OS.
+	var sample string
+	if runtime.GOOS == "windows" {
+		sample = `C:\Users\dev\Arduino\blink.ino`
+	} else {
+		sample = "/tmp/arduino/blink.ino"
+	}
+	uri, err := FormatFileURI(sample)
+	if err != nil {
+		t.Fatalf("FormatFileURI(%q) error = %v", sample, err)
+	}
+	got, err := ParseFileURI(uri)
+	if err != nil {
+		t.Fatalf("ParseFileURI(%q) error = %v", uri, err)
+	}
+	if got != sample {
+		t.Fatalf("FormatFileURI/ParseFileURI round-trip = %q, want %q", got, sample)
+	}
+}
