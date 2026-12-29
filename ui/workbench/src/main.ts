@@ -7,7 +7,7 @@ import {
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
 
-import { clear, el, iconChip, iconRefresh } from "./dom.ts";
+import { clear, el, iconArduinoLogo, iconMoon, iconRefresh, iconSun } from "./dom.ts";
 import {
   AuxPaneResultSchema,
   classifyToolPayload,
@@ -28,9 +28,18 @@ import { renderDoctorView } from "./views/doctor.ts";
 import { renderMemoryView } from "./views/memory.ts";
 
 type TabKey = "doctor" | "memory" | "crash";
+type ThemeMode = "light" | "dark";
+
+function detectInitialTheme(): ThemeMode {
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "light";
+}
 
 interface WorkbenchState {
   tab: TabKey;
+  theme: ThemeMode;
   connected: boolean;
   demo: boolean;
   loading: boolean;
@@ -52,6 +61,7 @@ interface WorkbenchState {
 
 const state: WorkbenchState = {
   tab: "doctor",
+  theme: detectInitialTheme(),
   connected: false,
   demo: false,
   loading: false,
@@ -67,12 +77,17 @@ const state: WorkbenchState = {
   canUpdateModelContext: false,
 };
 
+let lastRenderedTab: TabKey | null = null;
+
 const rootEl = document.getElementById("root")!;
 const app = new App({ name: "arduino-workbench", version: "2.0.0" });
 
 function applyHostContext(ctx: McpUiHostContext | undefined): void {
   if (!ctx) return;
   if (ctx.theme) {
+    if (ctx.theme === "light" || ctx.theme === "dark") {
+      state.theme = ctx.theme;
+    }
     applyDocumentTheme(ctx.theme);
   }
   if (ctx.styles?.variables) {
@@ -326,7 +341,7 @@ function renderToolbar(): HTMLElement {
     el(
       "div",
       { className: "brand" },
-      el("span", { className: "brand-icon" }, iconChip()),
+      el("span", { className: "brand-icon" }, iconArduinoLogo()),
       el(
         "div",
         { className: "brand-copy" },
@@ -378,6 +393,26 @@ function renderToolbar(): HTMLElement {
         iconRefresh(),
         state.loading ? "Refreshing…" : "Refresh",
       ),
+      el(
+        "button",
+        {
+          className: "btn btn-tonal btn-icon",
+          attrs: {
+            type: "button",
+            "aria-label": state.theme === "dark" ? "Switch to light mode" : "Switch to dark mode",
+            title: state.theme === "dark" ? "Switch to light mode" : "Switch to dark mode",
+          },
+          on: {
+            click: () => {
+              const nextTheme: ThemeMode = state.theme === "dark" ? "light" : "dark";
+              state.theme = nextTheme;
+              applyDocumentTheme(nextTheme);
+              render();
+            },
+          },
+        },
+        state.theme === "dark" ? iconSun() : iconMoon(),
+      ),
     ),
   );
 }
@@ -420,57 +455,58 @@ function render(): void {
   const activeBuild =
     state.builds.find((b) => b.build_id === state.selectedBuildID) ?? state.builds[0];
 
+  let viewNode: HTMLElement;
   if (state.tab === "doctor") {
-    shell.appendChild(
-      renderDoctorView({
-        env: state.env,
-        ports: state.ports,
-        cores: state.cores,
-        libraries: state.libraries,
-        filterQuery: state.filterQuery,
-        onFilterChange: (q) => {
-          const prevInput = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
-          const selStart = prevInput?.selectionStart ?? q.length;
-          const selEnd = prevInput?.selectionEnd ?? selStart;
-          state.filterQuery = q;
-          render();
-          const input = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
-          if (input) {
-            input.focus();
-            input.setSelectionRange(Math.min(selStart, q.length), Math.min(selEnd, q.length));
-          }
-        },
-        canSendMessage: state.canSendMessage,
-        onAskAgent: (p) => void handleAskAgent(p),
-      }),
-    );
+    viewNode = renderDoctorView({
+      env: state.env,
+      ports: state.ports,
+      cores: state.cores,
+      libraries: state.libraries,
+      filterQuery: state.filterQuery,
+      onFilterChange: (q) => {
+        const prevInput = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
+        const selStart = prevInput?.selectionStart ?? q.length;
+        const selEnd = prevInput?.selectionEnd ?? selStart;
+        state.filterQuery = q;
+        render();
+        const input = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
+        if (input) {
+          input.focus();
+          input.setSelectionRange(Math.min(selStart, q.length), Math.min(selEnd, q.length));
+        }
+      },
+      canSendMessage: state.canSendMessage,
+      onAskAgent: (p) => void handleAskAgent(p),
+    });
   } else if (state.tab === "memory") {
-    shell.appendChild(
-      renderMemoryView({
-        builds: state.builds,
-        selectedBuildID: state.selectedBuildID,
-        onSelectBuild: (id) => {
-          state.selectedBuildID = id;
-          syncModelContext("memory");
-          render();
-        },
-        canSendMessage: state.canSendMessage,
-        onAskAgent: (p) => void handleAskAgent(p),
-        onLoadDemo: () => void handleLoadDemo(),
-      }),
-    );
+    viewNode = renderMemoryView({
+      builds: state.builds,
+      selectedBuildID: state.selectedBuildID,
+      onSelectBuild: (id) => {
+        state.selectedBuildID = id;
+        syncModelContext("memory");
+        render();
+      },
+      canSendMessage: state.canSendMessage,
+      onAskAgent: (p) => void handleAskAgent(p),
+      onLoadDemo: () => void handleLoadDemo(),
+    });
   } else {
-    shell.appendChild(
-      renderCrashView({
-        crash: state.lastCrash,
-        activeBuild,
-        canSendMessage: state.canSendMessage,
-        onAskAgent: (p) => void handleAskAgent(p),
-        onOpenFile: (frame) => void handleOpenFile(frame),
-        onLoadDemo: () => void handleLoadDemo(),
-      }),
-    );
+    viewNode = renderCrashView({
+      crash: state.lastCrash,
+      activeBuild,
+      canSendMessage: state.canSendMessage,
+      onAskAgent: (p) => void handleAskAgent(p),
+      onOpenFile: (frame) => void handleOpenFile(frame),
+      onLoadDemo: () => void handleLoadDemo(),
+    });
   }
+
+  if (state.tab !== lastRenderedTab) {
+    viewNode.classList.add("is-entering");
+    lastRenderedTab = state.tab;
+  }
+  shell.appendChild(viewNode);
 
   clear(rootEl);
   rootEl.appendChild(shell);
@@ -500,7 +536,11 @@ app.ontoolcancelled = () => {
 };
 
 app.onhostcontextchanged = (ctx) => {
+  const prevTheme = state.theme;
   applyHostContext(ctx);
+  if (state.theme !== prevTheme) {
+    render();
+  }
 };
 
 // Initial render immediately so UI is responsive before host handshake finishes.

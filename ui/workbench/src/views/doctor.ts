@@ -46,7 +46,11 @@ function inlineStatus(status: string, labelOverride?: string): HTMLElement {
   return el(
     "span",
     { className: "inline-status", attrs: { "data-status": tone } },
-    showDot ? el("span", { className: "status-dot" }) : null,
+    showDot
+      ? el("span", {
+          className: status === "monitoring" ? "status-dot status-dot-live" : "status-dot",
+        })
+      : null,
     label,
   );
 }

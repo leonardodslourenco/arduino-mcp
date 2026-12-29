@@ -1,4 +1,4 @@
-import { el, fmtBytes, fmtDeltaBytes, fmtKB, fmtPct, fmtShortBuildLabel, fmtTime } from "../dom.ts";
+import { el, fmtBytes, fmtDeltaBytes, fmtKB, fmtPct, fmtShortBuildLabel, fmtTime, svgEl } from "../dom.ts";
 import {
   buildMemorySummaryPrompt,
   type MemoryUsage,
@@ -15,14 +15,44 @@ export interface MemoryViewProps {
   onLoadDemo: () => void;
 }
 
+type PoolKey = "flash" | "ram";
+
 const SEG_COLORS = ["var(--wb-seg-1)", "var(--wb-seg-2)", "var(--wb-seg-3)"];
 const FLASH_NAME_RE = /^\.?(?:text|rodata|irom|flash)/i;
 const RAM_NAME_RE = /^\.?(?:bss|data|dram|iram)/i;
+const DONUT_RADIUS = 46;
+const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
+const DONUT_STROKE_BASE = 11;
+const DONUT_GAP_PX = 2.5;
+
+interface SectionMeta {
+  pool: PoolKey;
+  segIdx: number;
+  color: string;
+}
 
 interface ClassifiedSections {
   flash: SectionSize[];
   ram: SectionSize[];
-  colorByName: Map<string, string>;
+  metaByName: Map<string, SectionMeta>;
+}
+
+interface DonutSegment {
+  label: string;
+  size: number;
+  sharePct: number;
+  color: string;
+}
+
+interface DonutCenterOverride {
+  pct: string;
+  label: string;
+  sub: string;
+}
+
+interface PoolController {
+  denom: number;
+  bindRow: (row: HTMLElement, segIdx: number, section: SectionSize) => void;
 }
 
 function classifySections(build: WorkbenchBuildSummary): ClassifiedSections {
@@ -47,15 +77,21 @@ function classifySections(build: WorkbenchBuildSummary): ClassifiedSections {
   flash.sort((a, b) => b.size - a.size);
   ram.sort((a, b) => b.size - a.size);
 
-  const colorByName = new Map<string, string>();
-  flash.slice(0, SEG_COLORS.length).forEach((s, idx) => {
-    colorByName.set(s.name, SEG_COLORS[idx]);
-  });
-  ram.slice(0, SEG_COLORS.length).forEach((s, idx) => {
-    colorByName.set(s.name, SEG_COLORS[idx]);
-  });
+  const metaByName = new Map<string, SectionMeta>();
+  const assignPoolMeta = (pool: PoolKey, items: SectionSize[]): void => {
+    items.forEach((s, idx) => {
+      const segIdx = Math.min(idx, SEG_COLORS.length - 1);
+      metaByName.set(s.name, {
+        pool,
+        segIdx,
+        color: SEG_COLORS[segIdx],
+      });
+    });
+  };
+  assignPoolMeta("flash", flash);
+  assignPoolMeta("ram", ram);
 
-  return { flash, ram, colorByName };
+  return { flash, ram, metaByName };
 }
 
 function statusPill(status: string): HTMLElement {
@@ -83,11 +119,30 @@ function statusDotColor(status: string): string {
   }
 }
 
-function renderSegmentedCard(
+function semanticArcColor(status: string): string {
+  switch (status) {
+    case "critical":
+      return "var(--wb-critical)";
+    case "warn":
+      return "var(--wb-warn)";
+    default:
+      return "var(--wb-accent)";
+  }
+}
+
+function formatFreeText(freeBytes: number): string {
+  if (freeBytes < 0) {
+    return `${fmtBytes(Math.abs(freeBytes))} over`;
+  }
+  return `${fmtBytes(freeBytes)} free`;
+}
+
+function renderDonutCard(
   title: string,
+  shortLabel: string,
   usage: MemoryUsage,
   poolSections: SectionSize[],
-): HTMLElement {
+): { card: HTMLElement; controller: PoolController } {
   const deltaText = fmtDeltaBytes(usage.delta_bytes);
   const deltaState =
     usage.delta_bytes === undefined || usage.delta_bytes === 0
@@ -98,87 +153,199 @@ function renderSegmentedCard(
 
   const totalSec = poolSections.reduce((acc, s) => acc + s.size, 0);
   const useSegmented = poolSections.length > 0 && usage.max_bytes > 0 && totalSec > 0;
+  const denom = useSegmented ? Math.max(usage.max_bytes, totalSec) : Math.max(usage.max_bytes, 1);
 
-  let barNode: HTMLElement;
-  let legendNode: HTMLElement | null = null;
+  const defaultPct = fmtPct(usage.used_pct);
+  const centerVal = el("span", { className: "donut-center-val mono", text: defaultPct });
+  const centerLabel = el("span", { className: "donut-center-label", text: shortLabel });
+  const centerSub = el("span", { className: "donut-center-sub mono", text: "" });
+  const centerOverlay = el(
+    "div",
+    { className: "donut-center", attrs: { "aria-hidden": "true" } },
+    centerVal,
+    centerLabel,
+    centerSub,
+  );
+
+  const arcs: SVGElement[] = [];
+  const legendButtons: HTMLElement[] = [];
+  const boundRows: Array<{ el: HTMLElement; segIdx: number }> = [];
+  let displaySegs: DonutSegment[] = [];
+
+  const arcGroup = svgEl("g", { class: "donut-arcs", transform: "rotate(-90 60 60)" });
+  const donutSvg = svgEl(
+    "svg",
+    {
+      width: 132,
+      height: 132,
+      viewBox: "0 0 120 120",
+      class: "donut-svg",
+      role: "img",
+      "aria-label": `${title}: ${defaultPct} used`,
+    },
+    svgEl("circle", {
+      cx: 60,
+      cy: 60,
+      r: DONUT_RADIUS,
+      fill: "none",
+      class: "donut-track",
+      "stroke-width": DONUT_STROKE_BASE,
+    }),
+    arcGroup,
+  );
+
+  const setActive = (segIdx: number | null, override?: DonutCenterOverride): void => {
+    if (segIdx === null || !displaySegs[segIdx]) {
+      donutSvg.classList.remove("has-hover");
+      centerOverlay.classList.remove("is-inspecting");
+      arcs.forEach((a) => a.classList.remove("is-active"));
+      legendButtons.forEach((b) => b.classList.remove("is-active"));
+      boundRows.forEach((r) => r.el.classList.remove("is-active"));
+      centerVal.textContent = defaultPct;
+      centerLabel.textContent = shortLabel;
+      centerSub.textContent = "";
+      return;
+    }
+
+    const seg = displaySegs[segIdx];
+    donutSvg.classList.add("has-hover");
+    centerOverlay.classList.add("is-inspecting");
+    arcs.forEach((a, i) => a.classList.toggle("is-active", i === segIdx));
+    legendButtons.forEach((b, i) => b.classList.toggle("is-active", i === segIdx));
+    boundRows.forEach((r) => r.el.classList.toggle("is-active", r.segIdx === segIdx));
+    centerVal.textContent = override ? override.pct : fmtPct(seg.sharePct);
+    centerLabel.textContent = override ? override.label : seg.label;
+    centerSub.textContent = override ? override.sub : fmtKB(seg.size);
+  };
+
+  let legendNode: HTMLElement;
 
   if (useSegmented) {
-    const top = poolSections.slice(0, SEG_COLORS.length - (poolSections.length > SEG_COLORS.length ? 1 : 0));
+    const hasOverflow = poolSections.length > SEG_COLORS.length;
+    const top = poolSections.slice(0, hasOverflow ? SEG_COLORS.length - 1 : SEG_COLORS.length);
     const overflow = poolSections.slice(top.length);
-    const displaySegs: Array<{ label: string; size: number; color: string }> = top.map((s, idx) => ({
+
+    displaySegs = top.map((s, idx) => ({
       label: s.name,
       size: s.size,
+      sharePct: (s.size / denom) * 100,
       color: SEG_COLORS[idx],
     }));
     if (overflow.length > 0) {
+      const otherSize = overflow.reduce((acc, s) => acc + s.size, 0);
       displaySegs.push({
         label: "other",
-        size: overflow.reduce((acc, s) => acc + s.size, 0),
+        size: otherSize,
+        sharePct: (otherSize / denom) * 100,
         color: SEG_COLORS[SEG_COLORS.length - 1],
       });
     }
-    const denom = Math.max(usage.max_bytes, totalSec);
 
-    barNode = el(
-      "div",
-      {
-        className: "seg-bar",
-        attrs: { role: "progressbar", "aria-label": `${title} usage` },
-      },
-      ...displaySegs.map((seg) =>
-        el("span", {
-          className: "seg-item",
-          attrs: { title: `${seg.label}: ${fmtBytes(seg.size)}` },
-          style: {
-            width: `${Math.max(0.8, (seg.size / denom) * 100).toFixed(2)}%`,
-            background: seg.color,
+    const multi = displaySegs.length > 1;
+    let offset = 0;
+    displaySegs.forEach((seg, idx) => {
+      const rawLen = (seg.size / denom) * DONUT_CIRCUMFERENCE;
+      const gap = multi ? Math.min(DONUT_GAP_PX, rawLen * 0.35) : 0;
+      const drawnLen = Math.max(0.8, rawLen - gap);
+      const dashOffset = -(offset + gap / 2);
+      offset += rawLen;
+
+      const arc = svgEl("circle", {
+        cx: 60,
+        cy: 60,
+        r: DONUT_RADIUS,
+        fill: "none",
+        stroke: seg.color,
+        "stroke-width": DONUT_STROKE_BASE,
+        "stroke-linecap": "butt",
+        "stroke-dasharray": `${drawnLen.toFixed(2)} ${DONUT_CIRCUMFERENCE.toFixed(2)}`,
+        "stroke-dashoffset": dashOffset.toFixed(2),
+        class: "donut-arc",
+        tabindex: 0,
+        role: "img",
+        "aria-label": `${seg.label}: ${fmtKB(seg.size)} (${fmtPct(seg.sharePct)})`,
+      });
+      arc.addEventListener("mouseenter", () => setActive(idx));
+      arc.addEventListener("mouseleave", () => setActive(null));
+      arc.addEventListener("focus", () => setActive(idx));
+      arc.addEventListener("blur", () => setActive(null));
+      arcs.push(arc);
+      arcGroup.appendChild(arc);
+    });
+
+    displaySegs.forEach((seg, idx) => {
+      const btn = el(
+        "button",
+        {
+          className: "seg-legend-btn",
+          attrs: {
+            type: "button",
+            "aria-label": `Highlight ${seg.label}: ${fmtKB(seg.size)} (${fmtPct(seg.sharePct)})`,
           },
-        }),
-      ),
-    );
+          on: {
+            mouseenter: () => setActive(idx),
+            mouseleave: () => setActive(null),
+            focus: () => setActive(idx),
+            blur: () => setActive(null),
+          },
+        },
+        el("span", { className: "legend-dot", style: { background: seg.color } }),
+        el("span", { className: "seg-legend-name mono", text: seg.label }),
+        el("span", { className: "seg-legend-val mono", text: fmtKB(seg.size) }),
+      );
+      legendButtons.push(btn);
+    });
 
+    const isOver = usage.free_bytes < 0;
     legendNode = el(
       "div",
-      { className: "seg-legend" },
-      ...displaySegs.map((seg) =>
-        el(
-          "span",
-          { className: "seg-legend-item" },
-          el("span", { className: "legend-dot", style: { background: seg.color } }),
-          el("span", { className: "mono", text: seg.label }),
-          el("span", { className: "seg-legend-val mono", text: fmtKB(seg.size) }),
-        ),
-      ),
+      { className: "seg-legend-list" },
+      ...legendButtons,
       el(
-        "span",
-        { className: "seg-legend-item seg-legend-free" },
-        el("span", { className: "legend-ring" }),
-        el("span", { text: "Free" }),
-        el("span", { className: "seg-legend-val mono", text: fmtKB(Math.max(0, usage.free_bytes)) }),
+        "div",
+        { className: "seg-legend-static" },
+        el("span", { className: isOver ? "legend-ring legend-ring-over" : "legend-ring" }),
+        el("span", { className: "seg-legend-name", text: isOver ? "Over" : "Free" }),
+        el("span", { className: "seg-legend-val mono", text: fmtKB(Math.abs(usage.free_bytes)) }),
       ),
     );
   } else {
-    const pct = Math.max(0, Math.min(100, usage.used_pct));
-    barNode = el(
-      "div",
+    const clampedPct = Math.max(0, Math.min(100, usage.used_pct));
+    const drawnLen = (clampedPct / 100) * DONUT_CIRCUMFERENCE;
+    const singleColor = semanticArcColor(usage.status);
+    displaySegs = [
       {
-        className: "seg-bar",
-        attrs: { role: "progressbar", "aria-label": `${title} usage` },
+        label: shortLabel,
+        size: usage.used_bytes,
+        sharePct: usage.used_pct,
+        color: singleColor,
       },
-      el("span", {
-        className: "seg-item meter-fill",
-        attrs: { "data-status": usage.status },
-        style: { width: `${pct.toFixed(2)}%` },
-      }),
-    );
+    ];
+    if (drawnLen > 0) {
+      const arc = svgEl("circle", {
+        cx: 60,
+        cy: 60,
+        r: DONUT_RADIUS,
+        fill: "none",
+        stroke: singleColor,
+        "stroke-width": DONUT_STROKE_BASE,
+        "stroke-linecap": clampedPct < 98 ? "round" : "butt",
+        "stroke-dasharray": `${drawnLen.toFixed(2)} ${DONUT_CIRCUMFERENCE.toFixed(2)}`,
+        "stroke-dashoffset": "0",
+        class: "donut-arc",
+      });
+      arcs.push(arc);
+      arcGroup.appendChild(arc);
+    }
     legendNode = el(
       "div",
-      { className: "seg-legend" },
+      { className: "seg-legend-list" },
       el("span", { className: "muted", text: `source: ${usage.source}` }),
     );
   }
 
-  return el(
+  const freeText = formatFreeText(usage.free_bytes);
+  const card = el(
     "section",
     { className: "panel memory-hero-card" },
     el(
@@ -200,18 +367,44 @@ function renderSegmentedCard(
     ),
     el(
       "div",
-      { className: "memory-hero-readout" },
-      el("span", { className: "hero-pct mono", text: fmtPct(usage.used_pct) }),
+      { className: "memory-hero-body" },
+      el("div", { className: "donut-wrap" }, donutSvg, centerOverlay),
       el(
         "div",
-        { className: "memory-bytes mono" },
-        el("span", { text: `${fmtBytes(usage.used_bytes)} / ${fmtBytes(usage.max_bytes)}` }),
-        el("span", { className: "muted", text: `${fmtBytes(usage.free_bytes)} free` }),
+        { className: "memory-hero-stats" },
+        el(
+          "div",
+          { className: "memory-bytes mono" },
+          el("span", { className: "memory-bytes-used", text: `${fmtBytes(usage.used_bytes)} / ${fmtBytes(usage.max_bytes)}` }),
+          el("span", {
+            className: usage.free_bytes < 0 ? "memory-bytes-over" : "muted",
+            text: freeText,
+          }),
+        ),
+        legendNode,
       ),
     ),
-    barNode,
-    legendNode,
   );
+
+  const controller: PoolController = {
+    denom,
+    bindRow: (row, segIdx, section) => {
+      if (!useSegmented || !displaySegs[segIdx]) return;
+      boundRows.push({ el: row, segIdx });
+      const override: DonutCenterOverride = {
+        pct: fmtPct((section.size / denom) * 100),
+        label: section.name,
+        sub: fmtKB(section.size),
+      };
+      row.setAttribute("tabindex", "0");
+      row.addEventListener("mouseenter", () => setActive(segIdx, override));
+      row.addEventListener("mouseleave", () => setActive(null));
+      row.addEventListener("focus", () => setActive(segIdx, override));
+      row.addEventListener("blur", () => setActive(null));
+    },
+  };
+
+  return { card, controller };
 }
 
 export function renderMemoryView(props: MemoryViewProps): HTMLElement {
@@ -270,14 +463,12 @@ export function renderMemoryView(props: MemoryViewProps): HTMLElement {
     );
   }
 
-  // Hero 2-column Bento row: Flash Storage & Dynamic RAM
+  // Hero 2-column Bento row: Flash Storage & Dynamic RAM reactive circular donuts
+  const flashDonut = renderDonutCard("Flash Storage", "Flash", active.flash, classified.flash);
+  const ramDonut = renderDonutCard("Dynamic RAM", "RAM", active.ram, classified.ram);
+
   stack.appendChild(
-    el(
-      "div",
-      { className: "memory-hero-grid" },
-      renderSegmentedCard("Flash Storage", active.flash, classified.flash),
-      renderSegmentedCard("Dynamic RAM", active.ram, classified.ram),
-    ),
+    el("div", { className: "memory-hero-grid" }, flashDonut.card, ramDonut.card),
   );
 
   // Bottom Bento card: Section Breakdown & Build Details
@@ -326,10 +517,11 @@ export function renderMemoryView(props: MemoryViewProps): HTMLElement {
                 const denom = s.max_size > 0 ? s.max_size : largestSection;
                 const pct = denom > 0 ? Math.max(0, Math.min(100, (s.size / denom) * 100)) : 0;
                 const shareLabel = s.max_size > 0 ? `${((s.size / s.max_size) * 100).toFixed(1)}%` : "—";
-                const segColor = classified.colorByName.get(s.name) ?? "var(--wb-accent)";
-                return el(
+                const meta = classified.metaByName.get(s.name);
+                const segColor = meta?.color ?? "var(--wb-accent)";
+                const row = el(
                   "div",
-                  { className: "section-row" },
+                  { className: meta ? "section-row section-row-interactive" : "section-row" },
                   el(
                     "div",
                     { className: "section-name-col" },
@@ -347,6 +539,11 @@ export function renderMemoryView(props: MemoryViewProps): HTMLElement {
                   el("span", { className: "mono section-bytes", text: fmtBytes(s.size) }),
                   el("span", { className: "mono section-share muted", text: shareLabel }),
                 );
+                if (meta) {
+                  const controller = meta.pool === "flash" ? flashDonut.controller : ramDonut.controller;
+                  controller.bindRow(row, meta.segIdx, s);
+                }
+                return row;
               }),
             ),
           ),
