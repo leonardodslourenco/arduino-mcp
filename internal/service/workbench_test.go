@@ -121,7 +121,11 @@ func TestCrashDecode_WorkspaceFramesAndDeepClonedCache(t *testing.T) {
 	}
 	missingFile := filepath.Join(sketchDir, "missing.cpp")
 
-	wantURI, err := fsguard.FormatFileURI(inWorkspaceFile)
+	canonicalInWS, err := filepath.EvalSymlinks(inWorkspaceFile)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	wantURI, err := fsguard.FormatFileURI(canonicalInWS)
 	if err != nil {
 		t.Fatalf("FormatFileURI: %v", err)
 	}
