@@ -1,0 +1,521 @@
+import "./styles.css";
+
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+  type McpUiHostContext,
+} from "@modelcontextprotocol/ext-apps";
+
+import { clear, el, iconChip, iconRefresh } from "./dom.ts";
+import {
+  AuxPaneResultSchema,
+  classifyToolPayload,
+  isSafeWorkspaceFileURI,
+  memorySnapshotToBuildSummary,
+  type CrashDecodeOutput,
+  type EnrichedPort,
+  type EnvironmentCheck,
+  type InstalledCore,
+  type InstalledLibrary,
+  type WorkbenchBuildSummary,
+  type WorkbenchSnapshot,
+  type WorkspaceFrameRef,
+} from "./schemas.ts";
+import { renderCrashView } from "./views/crash.ts";
+import { renderDoctorView } from "./views/doctor.ts";
+import { renderMemoryView } from "./views/memory.ts";
+
+type TabKey = "doctor" | "memory" | "crash";
+
+interface WorkbenchState {
+  tab: TabKey;
+  connected: boolean;
+  demo: boolean;
+  loading: boolean;
+  filterQuery: string;
+  selectedBuildID?: string;
+  env?: EnvironmentCheck;
+  ports: EnrichedPort[];
+  cores: InstalledCore[];
+  libraries: InstalledLibrary[];
+  builds: WorkbenchBuildSummary[];
+  lastCrash?: CrashDecodeOutput;
+  warnings: string[];
+  truncated: boolean;
+  notice?: string;
+  canCallServerTools: boolean;
+  canSendMessage: boolean;
+  canUpdateModelContext: boolean;
+}
+
+const state: WorkbenchState = {
+  tab: "doctor",
+  connected: false,
+  demo: false,
+  loading: false,
+  filterQuery: "",
+  ports: [],
+  cores: [],
+  libraries: [],
+  builds: [],
+  warnings: [],
+  truncated: false,
+  canCallServerTools: false,
+  canSendMessage: false,
+  canUpdateModelContext: false,
+};
+
+const rootEl = document.getElementById("root")!;
+const app = new App({ name: "arduino-workbench", version: "2.0.0" });
+
+function applyHostContext(ctx: McpUiHostContext | undefined): void {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+function syncCapabilities(): void {
+  const caps = app.getHostCapabilities();
+  state.canCallServerTools = Boolean(caps?.serverTools);
+  state.canSendMessage = Boolean(caps?.message);
+  state.canUpdateModelContext = Boolean(caps?.updateModelContext);
+}
+
+function ingestSnapshot(snap: WorkbenchSnapshot): void {
+  state.demo = snap.demo;
+  state.env = snap.environment;
+  state.ports = snap.ports ?? [];
+  state.cores = snap.cores ?? snap.environment?.installed_cores ?? [];
+  state.libraries = snap.libraries ?? [];
+  state.builds = snap.builds ?? [];
+  state.lastCrash = snap.last_crash;
+  state.warnings = snap.warnings ?? [];
+  state.truncated = Boolean(snap.truncated);
+
+  if (
+    state.selectedBuildID &&
+    !state.builds.some((b) => b.build_id === state.selectedBuildID)
+  ) {
+    state.selectedBuildID = state.builds[0]?.build_id;
+  } else if (!state.selectedBuildID && state.builds.length > 0) {
+    state.selectedBuildID = state.builds[0].build_id;
+  }
+}
+
+function ingestPayload(raw: unknown): void {
+  const classified = classifyToolPayload(raw);
+  switch (classified.kind) {
+    case "snapshot":
+      ingestSnapshot(classified.data);
+      return;
+    case "environment":
+      state.demo = false;
+      state.env = classified.data;
+      if (classified.data.installed_cores && state.cores.length === 0) {
+        state.cores = classified.data.installed_cores;
+      }
+      state.tab = "doctor";
+      return;
+    case "memory": {
+      const summary = memorySnapshotToBuildSummary(classified.data);
+      const rest = state.builds.filter((b) => b.build_id !== summary.build_id);
+      state.builds = [summary, ...rest];
+      state.selectedBuildID = summary.build_id;
+      if (classified.warnings?.length) {
+        state.warnings = classified.warnings;
+      }
+      state.demo = false;
+      state.tab = "memory";
+      return;
+    }
+    case "crash":
+      state.demo = false;
+      state.lastCrash = classified.data;
+      state.tab = "crash";
+      return;
+    case "unknown":
+      return;
+  }
+}
+
+function setNotice(msg: string | undefined): void {
+  state.notice = msg;
+  render();
+}
+
+function syncModelContext(tab: TabKey): void {
+  if (!state.connected || !state.canUpdateModelContext) return;
+  const activeBuild =
+    state.builds.find((b) => b.build_id === state.selectedBuildID) ?? state.builds[0];
+  const lines = [`Arduino Workbench active view: ${tab}`, `Mode: ${state.demo ? "demo" : "live"}`];
+  if (activeBuild) {
+    lines.push(`Selected build FQBN: ${activeBuild.fqbn}`);
+  }
+  if (state.lastCrash) {
+    lines.push(`Last crash type: ${state.lastCrash.crash.type}`);
+  }
+  void app
+    .updateModelContext({
+      content: [{ type: "text", text: lines.join("\n") }],
+    })
+    .catch(() => {
+      // Non-fatal: host may not persist context updates.
+    });
+}
+
+async function handleRefresh(): Promise<void> {
+  if (!state.connected || !state.canCallServerTools) {
+    setNotice("Host does not expose serverTools capability; refresh unavailable.");
+    return;
+  }
+  state.loading = true;
+  state.notice = undefined;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "workbench_refresh",
+      arguments: { refresh: true },
+    });
+    if (res.isError) {
+      setNotice("Refresh failed. Check server logs or try Demo Data.");
+    } else if (res.structuredContent !== undefined) {
+      ingestPayload(res.structuredContent);
+    }
+  } catch {
+    setNotice("Failed to call workbench_refresh on host.");
+  } finally {
+    state.loading = false;
+    render();
+  }
+}
+
+async function handleLoadDemo(): Promise<void> {
+  if (!state.connected || !state.canCallServerTools) {
+    setNotice("Demo data requires a connected MCP App host with serverTools capability.");
+    return;
+  }
+  state.loading = true;
+  state.notice = undefined;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "workbench_demo_data",
+      arguments: {},
+    });
+    if (res.isError) {
+      setNotice("Failed to load demo data from server.");
+    } else if (res.structuredContent !== undefined) {
+      ingestPayload(res.structuredContent);
+    }
+  } catch {
+    setNotice("Failed to call workbench_demo_data on host.");
+  } finally {
+    state.loading = false;
+    render();
+  }
+}
+
+async function handleAskAgent(prompt: string): Promise<void> {
+  if (!state.connected || !state.canSendMessage) {
+    setNotice("Host does not support sendMessage from this view.");
+    return;
+  }
+  try {
+    const res = await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: prompt }],
+    });
+    if (res.isError) {
+      setNotice("Host rejected the message request.");
+    } else {
+      setNotice("Sent structured summary to the agent.");
+    }
+  } catch {
+    setNotice("Unable to send message to host.");
+  }
+}
+
+async function handleOpenFile(frame: WorkspaceFrameRef): Promise<void> {
+  if (!isSafeWorkspaceFileURI(frame.file_uri)) {
+    setNotice("Refused to open non-local or invalid workspace URI.");
+    return;
+  }
+  if (!state.connected) {
+    setNotice(`Not connected to host; open ${frame.file}:${frame.line} manually.`);
+    return;
+  }
+  try {
+    const reqClient = app as unknown as {
+      request: <T>(
+        req: { method: string; params: Record<string, unknown> },
+        schema: unknown,
+      ) => Promise<T>;
+    };
+    const res = await reqClient.request<{ isError?: boolean }>(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri: frame.file_uri },
+      },
+      AuxPaneResultSchema,
+    );
+    if (res?.isError) {
+      setNotice(`Could not open ${frame.file}:${frame.line} in host editor.`);
+    }
+  } catch (err: unknown) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code === -32601) {
+      setNotice(`Editor navigation unavailable in this host. Open ${frame.file}:${frame.line}.`);
+    } else {
+      setNotice(`Unable to open ${frame.file}:${frame.line} in host editor.`);
+    }
+  }
+}
+
+function renderTopbar(): HTMLElement {
+  const modeLabel = state.demo ? "Demo" : state.connected ? "Live" : "Offline";
+  const modeClass = state.demo
+    ? "badge badge-accent"
+    : state.connected
+      ? "badge badge-ok"
+      : "badge";
+
+  return el(
+    "header",
+    { className: "topbar" },
+    el(
+      "div",
+      { className: "brand" },
+      el("span", { className: "brand-icon" }, iconChip()),
+      el("h1", { className: "brand-title", text: "Arduino Workbench" }),
+      el("span", { className: modeClass }, el("span", { className: "status-dot" }), modeLabel),
+    ),
+    el(
+      "div",
+      { className: "topbar-actions" },
+      el(
+        "button",
+        {
+          className: `btn${state.demo ? " btn-active" : ""}`,
+          attrs: {
+            type: "button",
+            disabled: state.loading || !state.canCallServerTools,
+          },
+          on: {
+            click: () => {
+              if (state.demo) {
+                void handleRefresh();
+              } else {
+                void handleLoadDemo();
+              }
+            },
+          },
+        },
+        state.demo ? "Exit Demo" : "Demo Data",
+      ),
+      el(
+        "button",
+        {
+          className: "btn",
+          attrs: {
+            type: "button",
+            disabled: state.loading || !state.canCallServerTools,
+            "aria-label": "Refresh workbench snapshot",
+          },
+          on: { click: () => void handleRefresh() },
+        },
+        iconRefresh(),
+        state.loading ? "Refreshing…" : "Refresh",
+      ),
+    ),
+  );
+}
+
+function renderTabs(): HTMLElement {
+  const tabs: Array<{ key: TabKey; label: string; count?: number }> = [
+    { key: "doctor", label: "Doctor", count: state.ports.length || undefined },
+    { key: "memory", label: "Memory", count: state.builds.length || undefined },
+    { key: "crash", label: "Crash", count: state.lastCrash?.frames?.length || undefined },
+  ];
+
+  return el(
+    "nav",
+    { className: "tabs", attrs: { role: "tablist", "aria-label": "Workbench views" } },
+    ...tabs.map((t) =>
+      el(
+        "button",
+        {
+          className: "tab-btn",
+          attrs: {
+            type: "button",
+            role: "tab",
+            "data-tab": t.key,
+            "aria-selected": state.tab === t.key ? "true" : "false",
+          },
+          on: {
+            click: () => {
+              state.tab = t.key;
+              syncModelContext(t.key);
+              render();
+            },
+          },
+        },
+        t.label,
+        t.count !== undefined ? el("span", { className: "tab-count", text: String(t.count) }) : null,
+      ),
+    ),
+  );
+}
+
+function render(): void {
+  const shell = el("div", { className: "shell" });
+  shell.appendChild(renderTopbar());
+  shell.appendChild(renderTabs());
+
+  if (state.notice) {
+    shell.appendChild(
+      el(
+        "div",
+        { className: "notice-banner", attrs: { role: "status", "aria-live": "polite" } },
+        el("span", { text: state.notice }),
+        el("button", {
+          className: "btn btn-ghost",
+          text: "Dismiss",
+          attrs: { type: "button" },
+          on: { click: () => setNotice(undefined) },
+        }),
+      ),
+    );
+  }
+
+  if (state.warnings.length > 0) {
+    shell.appendChild(
+      el(
+        "div",
+        { className: "warning-strip" },
+        el("strong", { text: state.truncated ? "Snapshot truncated (warnings)" : "Notices" }),
+        el(
+          "ul",
+          { className: "warning-list" },
+          ...state.warnings.slice(0, 6).map((w) => el("li", { text: w })),
+        ),
+      ),
+    );
+  }
+
+  const activeBuild =
+    state.builds.find((b) => b.build_id === state.selectedBuildID) ?? state.builds[0];
+
+  if (state.tab === "doctor") {
+    shell.appendChild(
+      renderDoctorView({
+        env: state.env,
+        ports: state.ports,
+        cores: state.cores,
+        libraries: state.libraries,
+        filterQuery: state.filterQuery,
+        onFilterChange: (q) => {
+          state.filterQuery = q;
+          render();
+          const input = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
+          if (input) {
+            input.focus();
+            input.setSelectionRange(q.length, q.length);
+          }
+        },
+        canSendMessage: state.canSendMessage,
+        onAskAgent: (p) => void handleAskAgent(p),
+      }),
+    );
+  } else if (state.tab === "memory") {
+    shell.appendChild(
+      renderMemoryView({
+        builds: state.builds,
+        selectedBuildID: state.selectedBuildID,
+        onSelectBuild: (id) => {
+          state.selectedBuildID = id;
+          syncModelContext("memory");
+          render();
+        },
+        canSendMessage: state.canSendMessage,
+        onAskAgent: (p) => void handleAskAgent(p),
+        onLoadDemo: () => void handleLoadDemo(),
+      }),
+    );
+  } else {
+    shell.appendChild(
+      renderCrashView({
+        crash: state.lastCrash,
+        activeBuild,
+        canSendMessage: state.canSendMessage,
+        onAskAgent: (p) => void handleAskAgent(p),
+        onOpenFile: (frame) => void handleOpenFile(frame),
+        onLoadDemo: () => void handleLoadDemo(),
+      }),
+    );
+  }
+
+  clear(rootEl);
+  rootEl.appendChild(shell);
+}
+
+// Register ALL SEP-1865 SDK handlers strictly BEFORE app.connect().
+app.ontoolinput = () => {
+  state.loading = true;
+  render();
+};
+
+app.ontoolresult = (params) => {
+  state.loading = false;
+  if (params.isError) {
+    setNotice("The latest tool invocation returned an error.");
+    return;
+  }
+  if (params.structuredContent !== undefined) {
+    ingestPayload(params.structuredContent);
+  }
+  render();
+};
+
+app.ontoolcancelled = () => {
+  state.loading = false;
+  setNotice("Tool invocation was canceled.");
+};
+
+app.onhostcontextchanged = (ctx) => {
+  applyHostContext(ctx);
+};
+
+// Initial render immediately so UI is responsive before host handshake finishes.
+render();
+
+void (async () => {
+  try {
+    await app.connect();
+    state.connected = true;
+    applyHostContext(app.getHostContext());
+    syncCapabilities();
+    render();
+
+    // If no initial tool result populated data yet and serverTools is available, hydrate snapshot.
+    if (
+      state.canCallServerTools &&
+      !state.env &&
+      state.builds.length === 0 &&
+      !state.lastCrash
+    ) {
+      await handleRefresh();
+    }
+  } catch {
+    state.connected = false;
+    state.notice = "Running standalone (no MCP App host connected).";
+    render();
+  }
+})();
