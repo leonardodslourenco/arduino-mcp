@@ -65,6 +65,7 @@ const ALLOWED_SVG_ATTRS = new Set([
   "offset",
   "stop-color",
   "mask",
+  "maskUnits",
   "transform",
   "class",
 ]);
@@ -206,7 +207,7 @@ export function iconArduinoLogo(): SVGElement {
       ),
       svgEl(
         "mask",
-        { id: "wb-logo-cut" },
+        { id: "wb-logo-cut", maskUnits: "userSpaceOnUse", x: 0, y: 0, width: 128, height: 128 },
         svgEl("rect", { width: 128, height: 128, fill: "white" }),
         svgEl("path", {
           d: "M 53 73 C 56 70, 59 67, 62 64 C 65 61, 68 58, 71 55",
