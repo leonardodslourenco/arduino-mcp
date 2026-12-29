@@ -937,3 +937,60 @@ func TestResolver_MultiRootRejectsAliasedParentCrossRootSymlinkELF(t *testing.T)
 		t.Fatalf("expected non-empty ELFPath for legitimate r1 ELF")
 	}
 }
+
+func TestReadManifestFromRoot(t *testing.T) {
+	ws := t.TempDir()
+	buildDir := filepath.Join(ws, "build")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validJSON := `{"schema_version":1,"sketch_rel_path":"sketches/blink","fqbn":"esp32:esp32:esp32s3","elf_rel_path":"blink.ino.elf","elf_sha256":"abc123","elf_size_bytes":4096,"built_at_utc":"2026-12-29T00:00:00Z","sources":[]}`
+	if err := os.WriteFile(filepath.Join(buildDir, artifacts.ManifestFilename), []byte(validJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	m, err := artifacts.ReadManifestFromRoot(root, filepath.Join("build", artifacts.ManifestFilename))
+	if err != nil {
+		t.Fatalf("ReadManifestFromRoot() unexpected error: %v", err)
+	}
+	if m.SketchRelPath != "sketches/blink" || m.FQBN != "esp32:esp32:esp32s3" {
+		t.Fatalf("unexpected manifest: %+v", m)
+	}
+
+	if _, err := artifacts.ReadManifestFromRoot(nil, artifacts.ManifestFilename); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("ReadManifestFromRoot(nil) err = %v, want ErrValidation", err)
+	}
+	if _, err := artifacts.ReadManifestFromRoot(root, ""); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("ReadManifestFromRoot(empty) err = %v, want ErrValidation", err)
+	}
+	if _, err := artifacts.ReadManifestFromRoot(root, "missing.json"); !os.IsNotExist(err) && !strings.Contains(strings.ToLower(err.Error()), "not exist") && !strings.Contains(strings.ToLower(err.Error()), "cannot find") {
+		t.Fatalf("ReadManifestFromRoot(missing) err = %v, want os.ErrNotExist", err)
+	}
+	if _, err := artifacts.ReadManifestFromRoot(root, filepath.Join("..", "outside.json")); err == nil {
+		t.Fatalf("ReadManifestFromRoot(traversal) succeeded, want error")
+	}
+	dirPath := filepath.Join(ws, "dir.json")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifacts.ReadManifestFromRoot(root, "dir.json"); !domain.IsCode(err, domain.ErrValidation) {
+		t.Fatalf("ReadManifestFromRoot(dir) err = %v, want ErrValidation", err)
+	}
+	outside := t.TempDir()
+	extFile := filepath.Join(outside, "ext.json")
+	if err := os.WriteFile(extFile, []byte(validJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(ws, "link.json")
+	if err := os.Symlink(extFile, linkPath); err == nil {
+		if _, err := artifacts.ReadManifestFromRoot(root, "link.json"); !domain.IsCode(err, domain.ErrWorkspaceEscape) {
+			t.Fatalf("ReadManifestFromRoot(symlink) err = %v, want ErrWorkspaceEscape", err)
+		}
+	}
+}
