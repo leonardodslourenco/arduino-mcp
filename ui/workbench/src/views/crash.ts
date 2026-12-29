@@ -10,10 +10,17 @@ import {
 export interface CrashViewProps {
   crash?: CrashDecodeOutput;
   activeBuild?: WorkbenchBuildSummary;
+  canCallServerTools: boolean;
   canSendMessage: boolean;
   onAskAgent: (prompt: string) => void;
   onOpenFile: (frame: WorkspaceFrameRef) => void;
   onLoadDemo: () => void;
+}
+
+function pathBasename(rawPath: string): string {
+  const normalized = rawPath.replaceAll("\\", "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) || rawPath : rawPath;
 }
 
 function freshnessPill(freshness: string | undefined): HTMLElement | null {
@@ -48,7 +55,7 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
       el("button", {
         className: "btn btn-primary",
         text: "Load Demo Data",
-        attrs: { type: "button" },
+        attrs: { type: "button", disabled: !props.canCallServerTools },
         on: { click: props.onLoadDemo },
       }),
     );
@@ -66,6 +73,9 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
     crash.crash.registers?.EXCVADDR || crash.crash.arch.toLowerCase().includes("xtensa")
       ? "EXCVADDR"
       : "Fault";
+  const starvingTasks = (crash.crash.starving_tasks ?? []).filter((t) => t.trim().length > 0);
+  const elfBase = crash.elf_path ? pathBasename(crash.elf_path) : "";
+  const shortSha = crash.elf_sha256 ? crash.elf_sha256.slice(0, 8) : "";
 
   // Crash Hero Bento Card with 3px semantic crimson left accent edge
   stack.appendChild(
@@ -94,6 +104,12 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
               ? el("span", { className: "badge badge-ok", text: "Symbolicated" })
               : el("span", { className: "badge badge-warn", text: "Parse-only" }),
             freshnessPill(crash.freshness),
+            crash.crash.total_crash_blocks && crash.crash.total_crash_blocks > 1
+              ? el("span", {
+                  className: "badge badge-warn mono",
+                  text: `${crash.crash.total_crash_blocks} crash blocks`,
+                })
+              : null,
           ),
         ),
         props.canSendMessage
@@ -108,6 +124,20 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
       crash.crash.exception_detail
         ? el("p", { className: "crash-detail", text: crash.crash.exception_detail })
         : null,
+      starvingTasks.length > 0
+        ? el(
+            "div",
+            { className: "starving-tasks-row" },
+            el("span", { className: "meta-key", text: "Starving tasks" }),
+            el(
+              "div",
+              { className: "starving-tasks-list" },
+              ...starvingTasks.map((task) =>
+                el("span", { className: "badge badge-critical mono", text: task }),
+              ),
+            ),
+          )
+        : null,
       el(
         "div",
         { className: "meta-row" },
@@ -121,13 +151,55 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
           ? el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: faultLabel }), el("span", { className: "mono", text: crash.crash.fault_addr }))
           : null,
         el("span", { className: "meta-pair" }, el("span", { className: "meta-key", text: "Source" }), el("span", { className: "mono", text: crash.source })),
+        elfBase
+          ? el(
+              "span",
+              { className: "meta-pair", attrs: { title: crash.elf_path } },
+              el("span", { className: "meta-key", text: "ELF" }),
+              el("span", { className: "mono meta-chip-inline", text: elfBase }),
+            )
+          : null,
+        shortSha
+          ? el(
+              "span",
+              { className: "meta-pair", attrs: { title: `SHA-256: ${crash.elf_sha256}` } },
+              el("span", { className: "meta-key", text: "SHA" }),
+              el("span", { className: "mono", text: shortSha }),
+            )
+          : null,
+        crash.toolchain_version
+          ? el(
+              "span",
+              {
+                className: "meta-pair",
+                attrs: crash.toolchain_source ? { title: crash.toolchain_source } : undefined,
+              },
+              el("span", { className: "meta-key", text: "Toolchain" }),
+              el("span", { className: "mono", text: crash.toolchain_version }),
+            )
+          : null,
       ),
       crash.hint ? el("div", { className: "crash-hint-strip", text: crash.hint }) : null,
     ),
   );
 
-  // Build call stack card
+  if (crash.crash.corrupted_backtrace === true) {
+    stack.appendChild(
+      el(
+        "section",
+        { className: "warning-strip", attrs: { role: "status" } },
+        el("strong", { text: "Corrupted Backtrace" }),
+        el("p", {
+          className: "warning-copy",
+          text: "The captured stack trace appears corrupted or truncated. Verify stack integrity, exception context, and ELF match before trusting frame ordering.",
+        }),
+      ),
+    );
+  }
+
+  // Build call stack card (or Raw Backtrace Addresses fallback when parse-only)
   const frames = crash.frames ?? [];
+  const rawAddresses = (crash.crash.addresses ?? []).filter((a) => a.trim().length > 0);
   const callStackCard =
     frames.length > 0
       ? el(
@@ -161,7 +233,14 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
                   el(
                     "div",
                     { className: "frame-top" },
-                    el("span", { className: "frame-fn mono", text: f.function || "??" }),
+                    el(
+                      "div",
+                      { className: "frame-fn-wrap" },
+                      el("span", { className: "frame-fn mono", text: f.function || "??" }),
+                      f.inlined === true
+                        ? el("span", { className: "badge badge-accent badge-xs", text: "inlined" })
+                        : null,
+                    ),
                     el("span", { className: "frame-addr mono", text: f.address }),
                   ),
                   wsRef
@@ -200,7 +279,39 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
             }),
           ),
         )
-      : null;
+      : rawAddresses.length > 0
+        ? el(
+            "section",
+            { className: "panel" },
+            el(
+              "div",
+              { className: "panel-header" },
+              el("h2", { className: "panel-title", text: "Raw Backtrace Addresses" }),
+              el("span", {
+                className: "panel-meta mono",
+                text: crash.crash.address_source
+                  ? `${crash.crash.address_source} · ${rawAddresses.length}`
+                  : `${rawAddresses.length} addr`,
+              }),
+            ),
+            el(
+              "div",
+              { className: "panel-body" },
+              el(
+                "div",
+                { className: "raw-addr-grid" },
+                ...rawAddresses.map((addr, idx) =>
+                  el(
+                    "div",
+                    { className: "reg-cell raw-addr-cell mono" },
+                    el("span", { className: "reg-name", text: `#${idx}` }),
+                    el("span", { className: "reg-val", text: addr }),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : null;
 
   // Build side column cards (CPU Registers + Raw Panic Excerpt)
   const sideCards: HTMLElement[] = [];
@@ -239,6 +350,27 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
   }
 
   if (crash.crash.raw_excerpt) {
+    const raw = crash.crash.raw_excerpt;
+    const isLong = raw.length > 260 || raw.split("\n").length > 4;
+    const preEl = el("pre", {
+      className: `raw-pre mono${isLong ? " is-collapsible" : ""}`,
+      text: raw,
+    });
+    let toggleBtn: HTMLButtonElement | null = null;
+    if (isLong) {
+      toggleBtn = el("button", {
+        className: "btn btn-ghost",
+        text: "Expand",
+        attrs: { type: "button", "aria-expanded": "false" },
+        on: {
+          click: () => {
+            const expanded = preEl.classList.toggle("is-expanded");
+            toggleBtn!.textContent = expanded ? "Collapse" : "Expand";
+            toggleBtn!.setAttribute("aria-expanded", expanded ? "true" : "false");
+          },
+        },
+      });
+    }
     sideCards.push(
       el(
         "section",
@@ -247,12 +379,9 @@ export function renderCrashView(props: CrashViewProps): HTMLElement {
           "div",
           { className: "panel-header" },
           el("h2", { className: "panel-title", text: "Raw Panic Excerpt" }),
+          toggleBtn,
         ),
-        el(
-          "div",
-          { className: "panel-body-pre" },
-          el("pre", { className: "raw-pre mono", text: crash.crash.raw_excerpt }),
-        ),
+        el("div", { className: "panel-body-pre" }, preEl),
       ),
     );
   }

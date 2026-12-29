@@ -4,7 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { isSafeSvgPaintAttr } from "./dom.ts";
 import {
+  AuxPaneResultSchema,
   buildCrashFixPrompt,
   buildEnvTroubleshootPrompt,
   buildMemorySummaryPrompt,
@@ -157,6 +159,33 @@ test("sendMessage prompt builders interpolate only bounded structured identifier
   const memPrompt = buildMemorySummaryPrompt(build);
   assert.ok(memPrompt.includes("80.0%"));
   assert.ok(memPrompt.includes("esp32:esp32:esp32s3"));
+});
+
+test("AuxPaneResultSchema accepts null, undefined, and { isError?: boolean }", () => {
+  assert.equal(AuxPaneResultSchema.safeParse(null).success, true);
+  assert.equal(AuxPaneResultSchema.safeParse(undefined).success, true);
+  assert.equal(AuxPaneResultSchema.safeParse({}).success, true);
+  assert.equal(AuxPaneResultSchema.safeParse({ isError: false }).success, true);
+  assert.equal(AuxPaneResultSchema.safeParse({ isError: true }).success, true);
+
+  assert.equal(AuxPaneResultSchema.safeParse("bad").success, false);
+  assert.equal(AuxPaneResultSchema.safeParse(123).success, false);
+  assert.equal(AuxPaneResultSchema.safeParse({ isError: "yes" }).success, false);
+});
+
+test("isSafeSvgPaintAttr allows local fragment urls and rejects external url() refs", () => {
+  assert.equal(isSafeSvgPaintAttr("fill", "#007C84"), true);
+  assert.equal(isSafeSvgPaintAttr("fill", "none"), true);
+  assert.equal(isSafeSvgPaintAttr("fill", "url(#wb-logo-bg)"), true);
+  assert.equal(isSafeSvgPaintAttr("stroke", "url(#wb-logo-ribbon)"), true);
+  assert.equal(isSafeSvgPaintAttr("mask", "url( #wb-logo-cut )"), true);
+  assert.equal(isSafeSvgPaintAttr("d", "M 0 0 L 10 10"), true);
+
+  assert.equal(isSafeSvgPaintAttr("fill", "url(https://evil.example/x.svg#a)"), false);
+  assert.equal(isSafeSvgPaintAttr("stroke", "url(javascript:alert(1))"), false);
+  assert.equal(isSafeSvgPaintAttr("mask", "url(//evil.example/m#cut)"), false);
+  assert.equal(isSafeSvgPaintAttr("fill", "url(#a) url(https://evil.example/x)"), false);
+  assert.equal(isSafeSvgPaintAttr("fill", "url(#a')"), false);
 });
 
 test("static security scan: zero unsafe DOM sinks, eval, or browser storage in src/", () => {

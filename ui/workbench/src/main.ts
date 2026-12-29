@@ -31,8 +31,12 @@ type TabKey = "doctor" | "memory" | "crash";
 type ThemeMode = "light" | "dark";
 
 function detectInitialTheme(): ThemeMode {
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  try {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+  } catch {
+    // Ignore matchMedia errors inside restricted sandboxes.
   }
   return "light";
 }
@@ -40,6 +44,8 @@ function detectInitialTheme(): ThemeMode {
 interface WorkbenchState {
   tab: TabKey;
   theme: ThemeMode;
+  hostTheme?: ThemeMode;
+  themeOverridden: boolean;
   connected: boolean;
   demo: boolean;
   loading: boolean;
@@ -62,6 +68,7 @@ interface WorkbenchState {
 const state: WorkbenchState = {
   tab: "doctor",
   theme: detectInitialTheme(),
+  themeOverridden: false,
   connected: false,
   demo: false,
   loading: false,
@@ -77,6 +84,11 @@ const state: WorkbenchState = {
   canUpdateModelContext: false,
 };
 
+interface RenderOptions {
+  restoreFocusSelector?: string;
+  restoreFocusBuildID?: string;
+}
+
 let lastRenderedTab: TabKey | null = null;
 
 const rootEl = document.getElementById("root")!;
@@ -86,8 +98,11 @@ function applyHostContext(ctx: McpUiHostContext | undefined): void {
   if (!ctx) return;
   if (ctx.theme) {
     if (ctx.theme === "light" || ctx.theme === "dark") {
+      state.hostTheme = ctx.theme;
       state.theme = ctx.theme;
     }
+    state.themeOverridden = false;
+    document.documentElement.removeAttribute("data-theme-override");
     applyDocumentTheme(ctx.theme);
   }
   if (ctx.styles?.variables) {
@@ -184,55 +199,71 @@ function syncModelContext(tab: TabKey): void {
     });
 }
 
-async function handleRefresh(): Promise<void> {
+function shouldRestoreToolbarFocus(action: "refresh" | "demo"): boolean {
+  const active = document.activeElement;
+  if (!active || active === document.body || active === rootEl) return true;
+  return active.getAttribute("data-action") === action;
+}
+
+async function handleRefresh(restoreAction?: "refresh" | "demo"): Promise<void> {
   if (!state.connected || !state.canCallServerTools) {
     setNotice("Host does not expose serverTools capability; refresh unavailable.");
     return;
   }
   state.loading = true;
   state.notice = undefined;
-  render();
+  render(
+    restoreAction ? { restoreFocusSelector: `[data-action="${restoreAction}"]` } : undefined,
+  );
   try {
     const res = await app.callServerTool({
       name: "workbench_refresh",
       arguments: { refresh: true },
     });
     if (res.isError) {
-      setNotice("Refresh failed. Check server logs or try Demo Data.");
+      state.notice = "Refresh failed. Check server logs or try Demo Data.";
     } else if (res.structuredContent !== undefined) {
       ingestPayload(res.structuredContent);
     }
   } catch {
-    setNotice("Failed to call workbench_refresh on host.");
+    state.notice = "Failed to call workbench_refresh on host.";
   } finally {
     state.loading = false;
-    render();
+    const opts =
+      restoreAction && shouldRestoreToolbarFocus(restoreAction)
+        ? { restoreFocusSelector: `[data-action="${restoreAction}"]` }
+        : undefined;
+    render(opts);
   }
 }
 
-async function handleLoadDemo(): Promise<void> {
+async function handleLoadDemo(fromToolbar = false): Promise<void> {
   if (!state.connected || !state.canCallServerTools) {
     setNotice("Demo data requires a connected MCP App host with serverTools capability.");
     return;
   }
   state.loading = true;
   state.notice = undefined;
-  render();
+  render(fromToolbar ? { restoreFocusSelector: '[data-action="demo"]' } : undefined);
   try {
     const res = await app.callServerTool({
       name: "workbench_demo_data",
       arguments: {},
     });
     if (res.isError) {
-      setNotice("Failed to load demo data from server.");
+      state.notice = "Failed to load demo data from server.";
     } else if (res.structuredContent !== undefined) {
       ingestPayload(res.structuredContent);
     }
   } catch {
-    setNotice("Failed to call workbench_demo_data on host.");
+    state.notice = "Failed to call workbench_demo_data on host.";
   } finally {
     state.loading = false;
-    render();
+    const opts =
+      fromToolbar && shouldRestoreToolbarFocus("demo")
+        ? { restoreFocusSelector: '[data-action="demo"]' }
+        : undefined;
+    render(opts);
   }
 }
 
@@ -272,7 +303,7 @@ async function handleOpenFile(frame: WorkspaceFrameRef): Promise<void> {
         schema: unknown,
       ) => Promise<T>;
     };
-    const res = await reqClient.request<{ isError?: boolean }>(
+    const res = await reqClient.request<{ isError?: boolean } | null | undefined>(
       {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri: frame.file_uri },
@@ -302,32 +333,56 @@ function renderSegmentedControl(): HTMLElement {
     { key: "crash", label: "Crash", count: state.lastCrash?.frames?.length || undefined },
   ];
 
+  const activateTab = (nextKey: TabKey): void => {
+    state.tab = nextKey;
+    syncModelContext(nextKey);
+    render({ restoreFocusSelector: `[data-tab="${nextKey}"]` });
+  };
+
+  const onTabKeydown = (ev: KeyboardEvent, idx: number): void => {
+    let nextIdx = -1;
+    if (ev.key === "ArrowRight") {
+      nextIdx = (idx + 1) % tabs.length;
+    } else if (ev.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    } else if (ev.key === "Home") {
+      nextIdx = 0;
+    } else if (ev.key === "End") {
+      nextIdx = tabs.length - 1;
+    }
+    if (nextIdx >= 0) {
+      ev.preventDefault();
+      activateTab(tabs[nextIdx].key);
+    }
+  };
+
   return el(
     "nav",
     { className: "segmented", attrs: { role: "tablist", "aria-label": "Workbench views" } },
-    ...tabs.map((t) =>
-      el(
+    ...tabs.map((t, idx) => {
+      const selected = state.tab === t.key;
+      return el(
         "button",
         {
           className: "tab-btn",
           attrs: {
+            id: `wb-tab-${t.key}`,
             type: "button",
             role: "tab",
             "data-tab": t.key,
-            "aria-selected": state.tab === t.key ? "true" : "false",
+            "aria-selected": selected ? "true" : "false",
+            "aria-controls": "wb-tabpanel-main",
+            tabindex: selected ? 0 : -1,
           },
           on: {
-            click: () => {
-              state.tab = t.key;
-              syncModelContext(t.key);
-              render();
-            },
+            click: () => activateTab(t.key),
+            keydown: (ev) => onTabKeydown(ev, idx),
           },
         },
         t.label,
         t.count !== undefined ? el("span", { className: "tab-count", text: String(t.count) }) : null,
-      ),
-    ),
+      );
+    }),
   );
 }
 
@@ -364,15 +419,17 @@ function renderToolbar(): HTMLElement {
           className: `btn btn-tonal${state.demo ? " btn-active" : ""}`,
           attrs: {
             type: "button",
+            "data-action": "demo",
             disabled: state.loading || !state.canCallServerTools,
             "aria-label": state.demo ? "Exit demo mode" : "Load demo data",
+            title: state.demo ? "Exit demo mode" : "Load demo data",
           },
           on: {
             click: () => {
               if (state.demo) {
-                void handleRefresh();
+                void handleRefresh("demo");
               } else {
-                void handleLoadDemo();
+                void handleLoadDemo(true);
               }
             },
           },
@@ -382,16 +439,21 @@ function renderToolbar(): HTMLElement {
       el(
         "button",
         {
-          className: "btn btn-tonal",
+          className: "btn btn-tonal btn-refresh",
           attrs: {
             type: "button",
+            "data-action": "refresh",
             disabled: state.loading || !state.canCallServerTools,
             "aria-label": "Refresh workbench snapshot",
+            title: "Refresh workbench snapshot",
           },
-          on: { click: () => void handleRefresh() },
+          on: { click: () => void handleRefresh("refresh") },
         },
         iconRefresh(),
-        state.loading ? "Refreshing…" : "Refresh",
+        el("span", {
+          className: "btn-label-wide",
+          text: state.loading ? "Refreshing…" : "Refresh",
+        }),
       ),
       el(
         "button",
@@ -399,6 +461,7 @@ function renderToolbar(): HTMLElement {
           className: "btn btn-tonal btn-icon",
           attrs: {
             type: "button",
+            "data-action": "theme",
             "aria-label": state.theme === "dark" ? "Switch to light mode" : "Switch to dark mode",
             title: state.theme === "dark" ? "Switch to light mode" : "Switch to dark mode",
           },
@@ -406,8 +469,16 @@ function renderToolbar(): HTMLElement {
             click: () => {
               const nextTheme: ThemeMode = state.theme === "dark" ? "light" : "dark";
               state.theme = nextTheme;
+              const matchesHost = state.hostTheme !== undefined && nextTheme === state.hostTheme;
+              if (matchesHost) {
+                state.themeOverridden = false;
+                document.documentElement.removeAttribute("data-theme-override");
+              } else {
+                state.themeOverridden = true;
+                document.documentElement.setAttribute("data-theme-override", "true");
+              }
               applyDocumentTheme(nextTheme);
-              render();
+              render({ restoreFocusSelector: '[data-action="theme"]' });
             },
           },
         },
@@ -417,7 +488,7 @@ function renderToolbar(): HTMLElement {
   );
 }
 
-function render(): void {
+function render(opts?: RenderOptions): void {
   const shell = el("div", { className: "shell" });
   shell.appendChild(renderToolbar());
 
@@ -464,19 +535,12 @@ function render(): void {
       libraries: state.libraries,
       filterQuery: state.filterQuery,
       onFilterChange: (q) => {
-        const prevInput = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
-        const selStart = prevInput?.selectionStart ?? q.length;
-        const selEnd = prevInput?.selectionEnd ?? selStart;
         state.filterQuery = q;
-        render();
-        const input = rootEl.querySelector('input[type="search"]') as HTMLInputElement | null;
-        if (input) {
-          input.focus();
-          input.setSelectionRange(Math.min(selStart, q.length), Math.min(selEnd, q.length));
-        }
       },
+      canCallServerTools: state.canCallServerTools,
       canSendMessage: state.canSendMessage,
       onAskAgent: (p) => void handleAskAgent(p),
+      onLoadDemo: () => void handleLoadDemo(),
     });
   } else if (state.tab === "memory") {
     viewNode = renderMemoryView({
@@ -485,8 +549,9 @@ function render(): void {
       onSelectBuild: (id) => {
         state.selectedBuildID = id;
         syncModelContext("memory");
-        render();
+        render({ restoreFocusBuildID: id });
       },
+      canCallServerTools: state.canCallServerTools,
       canSendMessage: state.canSendMessage,
       onAskAgent: (p) => void handleAskAgent(p),
       onLoadDemo: () => void handleLoadDemo(),
@@ -495,12 +560,17 @@ function render(): void {
     viewNode = renderCrashView({
       crash: state.lastCrash,
       activeBuild,
+      canCallServerTools: state.canCallServerTools,
       canSendMessage: state.canSendMessage,
       onAskAgent: (p) => void handleAskAgent(p),
       onOpenFile: (frame) => void handleOpenFile(frame),
       onLoadDemo: () => void handleLoadDemo(),
     });
   }
+
+  viewNode.setAttribute("id", "wb-tabpanel-main");
+  viewNode.setAttribute("role", "tabpanel");
+  viewNode.setAttribute("aria-labelledby", `wb-tab-${state.tab}`);
 
   if (state.tab !== lastRenderedTab) {
     viewNode.classList.add("is-entering");
@@ -510,6 +580,21 @@ function render(): void {
 
   clear(rootEl);
   rootEl.appendChild(shell);
+
+  if (opts?.restoreFocusBuildID !== undefined) {
+    const pills = rootEl.querySelectorAll("[data-build-id]");
+    for (const node of pills) {
+      if (node.getAttribute("data-build-id") === opts.restoreFocusBuildID) {
+        (node as HTMLElement).focus();
+        break;
+      }
+    }
+  } else if (opts?.restoreFocusSelector) {
+    const target = rootEl.querySelector(opts.restoreFocusSelector) as HTMLElement | null;
+    if (target && !target.hasAttribute("disabled")) {
+      target.focus();
+    }
+  }
 }
 
 // Register ALL SEP-1865 SDK handlers strictly BEFORE app.connect().
@@ -537,11 +622,15 @@ app.ontoolcancelled = () => {
 
 app.onhostcontextchanged = (ctx) => {
   const prevTheme = state.theme;
+  const prevOverridden = state.themeOverridden;
   applyHostContext(ctx);
-  if (state.theme !== prevTheme) {
+  if (state.theme !== prevTheme || state.themeOverridden !== prevOverridden) {
     render();
   }
 };
+
+// Apply initial theme to document root BEFORE first render.
+applyDocumentTheme(state.theme);
 
 // Initial render immediately so UI is responsive before host handshake finishes.
 render();

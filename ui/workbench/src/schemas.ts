@@ -190,9 +190,13 @@ export const WorkbenchSnapshotSchema = z.object({
   truncated: z.optional(z.boolean()),
 });
 
-export const AuxPaneResultSchema = z.object({
-  isError: z.optional(z.boolean()),
-});
+export const AuxPaneResultSchema = z.union([
+  z.null(),
+  z.undefined(),
+  z.object({
+    isError: z.optional(z.boolean()),
+  }),
+]);
 
 export type ToolchainProbe = z.infer<typeof ToolchainProbeSchema>;
 export type InstalledCore = z.infer<typeof InstalledCoreSchema>;

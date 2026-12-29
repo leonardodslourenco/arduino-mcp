@@ -1,4 +1,4 @@
-import { el, iconSearch } from "../dom.ts";
+import { clear, el, iconClose, iconSearch } from "../dom.ts";
 import {
   buildEnvTroubleshootPrompt,
   type EnrichedPort,
@@ -15,8 +15,10 @@ export interface DoctorViewProps {
   libraries: InstalledLibrary[];
   filterQuery: string;
   onFilterChange: (q: string) => void;
+  canCallServerTools: boolean;
   canSendMessage: boolean;
   onAskAgent: (prompt: string) => void;
+  onLoadDemo: () => void;
 }
 
 function inlineStatus(status: string, labelOverride?: string): HTMLElement {
@@ -65,6 +67,12 @@ function renderHeroStrip(props: DoctorViewProps): HTMLElement {
       el("p", {
         className: "empty-desc",
         text: "Click Refresh to query arduino-cli readiness, or load Demo data.",
+      }),
+      el("button", {
+        className: "btn btn-primary",
+        text: "Load Demo Data",
+        attrs: { type: "button", disabled: !props.canCallServerTools },
+        on: { click: props.onLoadDemo },
       }),
     );
   }
@@ -135,6 +143,7 @@ function renderPortsCard(ports: EnrichedPort[]): HTMLElement {
             { className: "grouped-list" },
             ...ports.map((p) => {
               const board = p.matching_boards?.[0];
+              const extraBoards = p.matching_boards?.slice(1) ?? [];
               const metaParts: string[] = [];
               if (p.monitor_baud_rate) metaParts.push(String(p.monitor_baud_rate));
               if (p.monitor_entries !== undefined) metaParts.push(`${p.monitor_entries} buf`);
@@ -143,14 +152,31 @@ function renderPortsCard(ports: EnrichedPort[]): HTMLElement {
               return el(
                 "div",
                 { className: "port-row" },
-                el("span", { className: "port-chip mono", text: p.address }),
+                el("span", {
+                  className: "port-chip mono",
+                  text: p.address,
+                  attrs: { title: p.address },
+                }),
                 el(
                   "div",
                   { className: "port-info" },
-                  el("div", {
-                    className: "port-board-name",
-                    text: board ? board.name : p.protocol_label || p.label || "Unknown device",
-                  }),
+                  el(
+                    "div",
+                    { className: "port-board-name-row" },
+                    el("span", {
+                      className: "port-board-name",
+                      text: board ? board.name : p.protocol_label || p.label || "Unknown device",
+                    }),
+                    extraBoards.length > 0
+                      ? el("span", {
+                          className: "badge badge-xs mono",
+                          text: `+${extraBoards.length}`,
+                          attrs: {
+                            title: `Also matches: ${extraBoards.map((b) => b.name).join(", ")}`,
+                          },
+                        })
+                      : null,
+                  ),
                   board
                     ? el("div", { className: "port-fqbn mono", text: board.fqbn })
                     : p.hardware_id
@@ -163,6 +189,12 @@ function renderPortsCard(ports: EnrichedPort[]): HTMLElement {
                   inlineStatus(p.monitor_state),
                   metaText ? el("span", { className: "port-meta mono", text: metaText }) : null,
                 ),
+                p.monitor_last_error
+                  ? el("div", {
+                      className: "port-error mono",
+                      text: p.monitor_last_error,
+                    })
+                  : null,
               );
             }),
           ),
@@ -238,13 +270,137 @@ function renderToolchainsAndWorkspaceCard(
   );
 }
 
-function renderCoresAndLibsCard(props: DoctorViewProps): HTMLElement {
-  const q = props.filterQuery.trim().toLowerCase();
-  const cores = props.cores.filter(
+function populateCatalogGrid(
+  grid: HTMLElement,
+  allCores: InstalledCore[],
+  allLibs: InstalledLibrary[],
+  rawQuery: string,
+): void {
+  const q = rawQuery.trim().toLowerCase();
+  const cores = allCores.filter(
     (c) => !q || c.id.toLowerCase().includes(q) || (c.name ?? "").toLowerCase().includes(q),
   );
-  const libs = props.libraries.filter(
+  const libs = allLibs.filter(
     (l) => !q || l.name.toLowerCase().includes(q) || (l.author ?? "").toLowerCase().includes(q),
+  );
+
+  clear(grid);
+  grid.appendChild(
+    el(
+      "div",
+      { className: "catalog-col" },
+      el(
+        "div",
+        { className: "sub-header" },
+        el("span", { className: "sub-title", text: "Installed Cores" }),
+        el("span", { className: "panel-meta mono", text: String(cores.length) }),
+      ),
+      cores.length === 0
+        ? el("p", {
+            className: "list-empty muted",
+            text: q ? "No matching cores." : "No installed cores reported.",
+          })
+        : el(
+            "div",
+            { className: "grouped-list" },
+            ...cores.map((c) =>
+              el(
+                "div",
+                { className: "catalog-row" },
+                el(
+                  "div",
+                  { className: "catalog-row-main" },
+                  el("div", { className: "catalog-name mono", text: c.id }),
+                  c.name ? el("div", { className: "catalog-sub", text: c.name }) : null,
+                ),
+                el(
+                  "div",
+                  { className: "catalog-ver mono" },
+                  el("span", { text: c.installed_version || "—" }),
+                  c.latest_version && c.latest_version !== c.installed_version
+                    ? el("span", { className: "badge badge-warn", text: `→ ${c.latest_version}` })
+                    : null,
+                ),
+              ),
+            ),
+          ),
+    ),
+  );
+
+  grid.appendChild(
+    el(
+      "div",
+      { className: "catalog-col" },
+      el(
+        "div",
+        { className: "sub-header" },
+        el("span", { className: "sub-title", text: "Installed Libraries" }),
+        el("span", { className: "panel-meta mono", text: String(libs.length) }),
+      ),
+      libs.length === 0
+        ? el("p", {
+            className: "list-empty muted",
+            text: q ? "No matching libraries." : "No installed libraries reported.",
+          })
+        : el(
+            "div",
+            { className: "grouped-list" },
+            ...libs.map((l) => {
+              const archs = (l.architectures ?? []).filter((a) => a.trim().length > 0);
+              const visibleArchs = archs.slice(0, 2);
+              const hiddenArchCount = Math.max(0, archs.length - visibleArchs.length);
+              return el(
+                "div",
+                {
+                  className: "catalog-row",
+                  attrs: l.sentence ? { title: l.sentence } : undefined,
+                },
+                el(
+                  "div",
+                  { className: "catalog-row-main" },
+                  el(
+                    "div",
+                    { className: "catalog-name-row" },
+                    el("span", { className: "catalog-name", text: l.name }),
+                    ...visibleArchs.map((arch) =>
+                      el("span", {
+                        className: "badge badge-xs mono",
+                        text: arch,
+                      }),
+                    ),
+                    hiddenArchCount > 0
+                      ? el("span", {
+                          className: "badge badge-xs mono",
+                          text: `+${hiddenArchCount}`,
+                          attrs: { title: archs.join(", ") },
+                        })
+                      : null,
+                  ),
+                  l.author ? el("div", { className: "catalog-sub", text: l.author }) : null,
+                ),
+                el("span", { className: "catalog-ver mono", text: l.version || "—" }),
+              );
+            }),
+          ),
+    ),
+  );
+}
+
+function renderCoresAndLibsCard(props: DoctorViewProps): HTMLElement {
+  const catalogGrid = el("div", { className: "catalog-grid" });
+  populateCatalogGrid(catalogGrid, props.cores, props.libraries, props.filterQuery);
+
+  const clearBtn = el(
+    "button",
+    {
+      className: `search-clear-btn${props.filterQuery.length === 0 ? " is-hidden" : ""}`,
+      attrs: {
+        type: "button",
+        "aria-label": "Clear filter",
+        title: "Clear filter",
+      },
+    },
+    iconClose(),
   );
 
   const filterInput = el("input", {
@@ -260,9 +416,20 @@ function renderCoresAndLibsCard(props: DoctorViewProps): HTMLElement {
     on: {
       input: (ev) => {
         const target = ev.currentTarget as HTMLInputElement;
-        props.onFilterChange(target.value);
+        const val = target.value;
+        props.onFilterChange(val);
+        clearBtn.classList.toggle("is-hidden", val.length === 0);
+        populateCatalogGrid(catalogGrid, props.cores, props.libraries, val);
       },
     },
+  });
+
+  clearBtn.addEventListener("click", () => {
+    filterInput.value = "";
+    props.onFilterChange("");
+    clearBtn.classList.add("is-hidden");
+    populateCatalogGrid(catalogGrid, props.cores, props.libraries, "");
+    filterInput.focus();
   });
 
   return el(
@@ -272,77 +439,24 @@ function renderCoresAndLibsCard(props: DoctorViewProps): HTMLElement {
       "div",
       { className: "panel-header" },
       el("h2", { className: "panel-title", text: "Cores & Libraries" }),
-      el("label", { className: "search-pill" }, iconSearch(), filterInput),
-    ),
-    el(
-      "div",
-      { className: "catalog-grid" },
       el(
         "div",
-        { className: "catalog-col" },
-        el(
-          "div",
-          { className: "sub-header" },
-          el("span", { className: "sub-title", text: "Installed Cores" }),
-          el("span", { className: "panel-meta mono", text: String(cores.length) }),
-        ),
-        cores.length === 0
-          ? el("p", { className: "list-empty muted", text: q ? "No matching cores." : "No installed cores reported." })
-          : el(
-              "div",
-              { className: "grouped-list" },
-              ...cores.map((c) =>
-                el(
-                  "div",
-                  { className: "catalog-row" },
-                  el(
-                    "div",
-                    { className: "catalog-row-main" },
-                    el("div", { className: "catalog-name mono", text: c.id }),
-                    c.name ? el("div", { className: "catalog-sub", text: c.name }) : null,
-                  ),
-                  el(
-                    "div",
-                    { className: "catalog-ver mono" },
-                    el("span", { text: c.installed_version || "—" }),
-                    c.latest_version && c.latest_version !== c.installed_version
-                      ? el("span", { className: "badge badge-warn", text: `→ ${c.latest_version}` })
-                      : null,
-                  ),
-                ),
-              ),
-            ),
-      ),
-      el(
-        "div",
-        { className: "catalog-col" },
-        el(
-          "div",
-          { className: "sub-header" },
-          el("span", { className: "sub-title", text: "Installed Libraries" }),
-          el("span", { className: "panel-meta mono", text: String(libs.length) }),
-        ),
-        libs.length === 0
-          ? el("p", { className: "list-empty muted", text: q ? "No matching libraries." : "No installed libraries reported." })
-          : el(
-              "div",
-              { className: "grouped-list" },
-              ...libs.map((l) =>
-                el(
-                  "div",
-                  { className: "catalog-row" },
-                  el(
-                    "div",
-                    { className: "catalog-row-main" },
-                    el("div", { className: "catalog-name", text: l.name }),
-                    l.author ? el("div", { className: "catalog-sub", text: l.author }) : null,
-                  ),
-                  el("span", { className: "catalog-ver mono", text: l.version || "—" }),
-                ),
-              ),
-            ),
+        {
+          className: "search-pill",
+          on: {
+            click: (ev) => {
+              if (ev.target !== clearBtn && !clearBtn.contains(ev.target as Node)) {
+                filterInput.focus();
+              }
+            },
+          },
+        },
+        iconSearch(),
+        filterInput,
+        clearBtn,
       ),
     ),
+    catalogGrid,
   );
 }
 

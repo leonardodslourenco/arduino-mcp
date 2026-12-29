@@ -6,8 +6,11 @@ const ALLOWED_HTML_ATTRS = new Set([
   "type",
   "role",
   "aria-label",
+  "aria-labelledby",
   "aria-selected",
   "aria-controls",
+  "aria-pressed",
+  "aria-expanded",
   "aria-live",
   "aria-hidden",
   "tabindex",
@@ -20,6 +23,7 @@ const ALLOWED_HTML_ATTRS = new Set([
   "data-status",
   "data-tab",
   "data-build-id",
+  "data-action",
   "scope",
   "colspan",
   "for",
@@ -135,6 +139,19 @@ export function clear(node: Element): void {
   node.replaceChildren();
 }
 
+const SVG_PAINT_ATTRS = new Set(["fill", "stroke", "mask"]);
+const URL_FUNC_RE = /url\s*\(/i;
+const LOCAL_URL_ONLY_RE = /^\s*url\(\s*#[^)\s"']+\s*\)\s*$/i;
+
+/**
+ * Ensures SVG paint/mask attributes never reference external url(...) targets.
+ */
+export function isSafeSvgPaintAttr(attr: string, value: string): boolean {
+  if (!SVG_PAINT_ATTRS.has(attr)) return true;
+  if (!URL_FUNC_RE.test(value)) return true;
+  return LOCAL_URL_ONLY_RE.test(value);
+}
+
 export function svgEl(
   tag:
     | "svg"
@@ -152,7 +169,9 @@ export function svgEl(
   const node = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (!ALLOWED_SVG_ATTRS.has(k)) continue;
-    node.setAttribute(k, String(v));
+    const strVal = String(v);
+    if (!isSafeSvgPaintAttr(k, strVal)) continue;
+    node.setAttribute(k, strVal);
   }
   for (const child of children) {
     node.appendChild(child);
@@ -198,13 +217,22 @@ export function iconArduinoLogo(): SVGElement {
         }),
       ),
     ),
-    svgEl("rect", { x: 6, y: 6, width: 116, height: 116, rx: 28, fill: "url(#wb-logo-bg)" }),
+    svgEl("rect", {
+      x: 6,
+      y: 6,
+      width: 116,
+      height: 116,
+      rx: 28,
+      class: "wb-logo-plate",
+      fill: "url(#wb-logo-bg)",
+    }),
     svgEl("rect", {
       x: 6.75,
       y: 6.75,
       width: 114.5,
       height: 114.5,
       rx: 27.25,
+      class: "wb-logo-border",
       fill: "none",
       stroke: "#CBD5E1",
       "stroke-opacity": 0.7,
@@ -328,12 +356,25 @@ export function iconSearch(): SVGElement {
   );
 }
 
+export function iconClose(): SVGElement {
+  return svgEl(
+    "svg",
+    {
+      width: 12,
+      height: 12,
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 1.6,
+      "stroke-linecap": "round",
+      "aria-hidden": "true",
+    },
+    svgEl("path", { d: "M4.5 4.5l7 7M11.5 4.5l-7 7" }),
+  );
+}
+
 export function fmtBytes(bytes: number): string {
   if (!Number.isFinite(bytes)) return "—";
-  const abs = Math.abs(bytes);
-  if (abs < 1024) {
-    return `${Math.round(bytes).toLocaleString("en-US")} B`;
-  }
   return `${Math.round(bytes).toLocaleString("en-US")} B`;
 }
 
