@@ -331,6 +331,15 @@ func TestServer_InstructionsAndDualChannelFramingProtocol(t *testing.T) {
 				},
 			}, nil
 		},
+		wbSnapFn: func(_ context.Context, _ service.WorkbenchSnapshotInput) (*service.WorkbenchSnapshotOutput, error) {
+			return &service.WorkbenchSnapshotOutput{
+				Demo:     false,
+				Warnings: []string{bidiPayload},
+			}, nil
+		},
+		wbDemoFn: func(_ context.Context) (*service.WorkbenchSnapshotOutput, error) {
+			return &service.WorkbenchSnapshotOutput{Demo: true}, nil
+		},
 	}
 
 	srv, err := New(svc, Options{})
@@ -376,7 +385,7 @@ func TestServer_InstructionsAndDualChannelFramingProtocol(t *testing.T) {
 		}
 	}
 
-	// 2. All 6 untrusted tools wrap Content[0] with nonce delimiters and strip BiDi runes on Content[0].
+	// 2. All 8 untrusted tools wrap Content[0] with nonce delimiters and strip BiDi runes on Content[0].
 	untrustedCalls := []struct {
 		name string
 		args map[string]any
@@ -387,6 +396,8 @@ func TestServer_InstructionsAndDualChannelFramingProtocol(t *testing.T) {
 		{"sketch_upload", map[string]any{"sketch_path": "blink", "port": "COM5", "fqbn": "esp32:esp32:esp32"}},
 		{"crash_decode", map[string]any{"crash_log": "Guru"}},
 		{"lib_search", map[string]any{"query": "wifi"}},
+		{"open_workbench", map[string]any{}},
+		{"workbench_refresh", map[string]any{}},
 	}
 	for _, tc := range untrustedCalls {
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
@@ -463,6 +474,7 @@ func TestServer_InstructionsAndDualChannelFramingProtocol(t *testing.T) {
 		{"serial_monitor_reset", map[string]any{"port": "COM5"}},
 		{"serial_monitor_stop", map[string]any{"port": "COM5"}},
 		{"memory_report", map[string]any{"build_path": "build"}},
+		{"workbench_demo_data", map[string]any{}},
 	}
 	for _, tc := range trustedCalls {
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})

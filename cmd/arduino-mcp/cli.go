@@ -226,6 +226,7 @@ Environment variables:
   ARDUINO_MCP_LOG_LEVEL          Log level: debug, info, warn, error (default: info)
   ARDUINO_MCP_MEM_WARN_PCT       Flash/RAM warning threshold % (default: 80)
   ARDUINO_MCP_MEM_CRITICAL_PCT   Flash/RAM critical threshold % (default: 90)
+  ARDUINO_MCP_APP_HTML           Optional local override HTML file for Workbench UI (regular UTF-8 .html/.htm <= 10 MiB)
 `)
 }
 

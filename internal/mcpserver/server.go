@@ -14,6 +14,7 @@ import (
 	"github.com/leonardodslourenco/arduino-mcp/internal/domain"
 	"github.com/leonardodslourenco/arduino-mcp/internal/serialmon"
 	"github.com/leonardodslourenco/arduino-mcp/internal/service"
+	"github.com/leonardodslourenco/arduino-mcp/internal/webui"
 )
 
 const (
@@ -44,6 +45,8 @@ type Service interface {
 	SerialDiagnose(ctx context.Context, in service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error)
 	CrashDecode(ctx context.Context, in service.CrashDecodeInput) (*service.CrashDecodeOutput, error)
 	MemoryReport(ctx context.Context, in service.MemoryReportInput) (*service.MemoryReportOutput, error)
+	WorkbenchSnapshot(ctx context.Context, in service.WorkbenchSnapshotInput) (*service.WorkbenchSnapshotOutput, error)
+	WorkbenchDemoData(ctx context.Context) (*service.WorkbenchSnapshotOutput, error)
 }
 
 // Options configures an MCP Server instance.
@@ -51,18 +54,20 @@ type Options struct {
 	Version        string
 	Logger         *slog.Logger
 	WorkspaceRoots RootsUpdater
+	UIProvider     webui.Provider
 	OnShutdown     func(ctx context.Context) error
 }
 
-// Server wraps the official MCP Go SDK server and registers all arduino-mcp tools.
+// Server wraps the official MCP Go SDK server and registers all arduino-mcp tools and resources.
 type Server struct {
 	mcp        *mcp.Server
 	logger     *slog.Logger
 	roots      *rootsSyncer
+	uiProvider webui.Provider
 	onShutdown func(ctx context.Context) error
 }
 
-// New constructs a Server and registers all 19 typed MCP tools.
+// New constructs a Server and registers all 22 typed MCP tools plus the SEP-1865 Workbench resource.
 func New(svc Service, opts Options) (*Server, error) {
 	if svc == nil {
 		return nil, domain.NewError(domain.ErrValidation, "service dependency is required", "")
@@ -74,6 +79,10 @@ func New(svc Service, opts Options) (*Server, error) {
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
+	}
+	uiProvider := opts.UIProvider
+	if uiProvider == nil {
+		uiProvider = webui.EmbeddedProvider()
 	}
 
 	syncer := newRootsSyncer(opts.WorkspaceRoots, logger)
@@ -99,15 +108,18 @@ func New(svc Service, opts Options) (*Server, error) {
 		mcp:        m,
 		logger:     logger,
 		roots:      syncer,
+		uiProvider: uiProvider,
 		onShutdown: opts.OnShutdown,
 	}
 
-	registerTool(s, "doctor_environment_check", "Check arduino-cli version, data directory, workspace confinement, active serial sessions, and addr2line toolchains.", &mcp.ToolAnnotations{
+	registerWorkbenchResource(s)
+
+	registerToolWithMeta(s, "doctor_environment_check", "Check arduino-cli version, data directory, workspace confinement, active serial sessions, and addr2line toolchains.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, false, svc.DoctorEnvironmentCheck)
+	}, workbenchInlineToolMeta(), false, svc.DoctorEnvironmentCheck)
 	registerTool(s, "board_list", "List connected boards/ports enriched with active serial monitor ownership state.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: boolPtr(false),
@@ -204,18 +216,38 @@ func New(svc Service, opts Options) (*Server, error) {
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
 	}, true, svc.SerialDiagnose)
-	registerTool(s, "crash_decode", "Parse and symbolicate ESP32/ESP8266 crash dumps from raw text or a monitored port buffer with ELF freshness checks.", &mcp.ToolAnnotations{
+	registerToolWithMeta(s, "crash_decode", "Parse and symbolicate ESP32/ESP8266 crash dumps from raw text or a monitored port buffer with ELF freshness checks.", &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, true, svc.CrashDecode)
-	registerTool(s, "memory_report", "Return Flash/RAM usage, threshold status, and build-to-build deltas (cached or compiled on demand).", &mcp.ToolAnnotations{
+	}, workbenchInlineToolMeta(), true, svc.CrashDecode)
+	registerToolWithMeta(s, "memory_report", "Return Flash/RAM usage, threshold status, and build-to-build deltas (cached or compiled on demand).", &mcp.ToolAnnotations{
 		ReadOnlyHint:    false,
 		DestructiveHint: boolPtr(false),
 		IdempotentHint:  true,
 		OpenWorldHint:   boolPtr(false),
-	}, false, svc.MemoryReport)
+	}, workbenchInlineToolMeta(), false, svc.MemoryReport)
+	registerToolWithMeta(s, "open_workbench", "Open the interactive Arduino Workbench UI showing CLI readiness, boards, libraries, Flash/RAM deltas, and the latest crash backtrace.", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, openWorkbenchToolMeta(), true, svc.WorkbenchSnapshot)
+	registerToolWithMeta(s, "workbench_refresh", "Refresh the Arduino Workbench snapshot (app-only).", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, workbenchAppOnlyToolMeta(), true, svc.WorkbenchSnapshot)
+	registerToolWithMeta(s, "workbench_demo_data", "Return deterministic synthetic ESP32-S3 demo data for the Arduino Workbench UI (app-only).", &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}, workbenchAppOnlyToolMeta(), false, func(ctx context.Context, _ struct{}) (*service.WorkbenchSnapshotOutput, error) {
+		return svc.WorkbenchDemoData(ctx)
+	})
 
 	return s, nil
 }
@@ -258,10 +290,23 @@ func registerTool[In any, Out any](
 	untrusted bool,
 	fn func(context.Context, In) (Out, error),
 ) {
+	registerToolWithMeta(s, name, description, annotations, nil, untrusted, fn)
+}
+
+func registerToolWithMeta[In any, Out any](
+	s *Server,
+	name string,
+	description string,
+	annotations *mcp.ToolAnnotations,
+	meta mcp.Meta,
+	untrusted bool,
+	fn func(context.Context, In) (Out, error),
+) {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        name,
 		Description: description,
 		Annotations: annotations,
+		Meta:        meta,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, input In) (callRes *mcp.CallToolResult, callOut any, callErr error) {
 		defer func() {
 			if r := recover(); r != nil {

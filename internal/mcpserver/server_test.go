@@ -45,6 +45,8 @@ type fakeService struct {
 	diagFn         func(context.Context, service.SerialDiagnoseInput) (*serialmon.DiagnoseReport, error)
 	crashFn        func(context.Context, service.CrashDecodeInput) (*service.CrashDecodeOutput, error)
 	memFn          func(context.Context, service.MemoryReportInput) (*service.MemoryReportOutput, error)
+	wbSnapFn       func(context.Context, service.WorkbenchSnapshotInput) (*service.WorkbenchSnapshotOutput, error)
+	wbDemoFn       func(context.Context) (*service.WorkbenchSnapshotOutput, error)
 }
 
 func (f *fakeService) DoctorEnvironmentCheck(ctx context.Context, in service.EnvironmentCheckInput) (*service.EnvironmentCheckOutput, error) {
@@ -163,6 +165,18 @@ func (f *fakeService) MemoryReport(ctx context.Context, in service.MemoryReportI
 		Snapshot: &memreport.Snapshot{SchemaVersion: 1, OverallStatus: memreport.StatusOK},
 	}, nil
 }
+func (f *fakeService) WorkbenchSnapshot(ctx context.Context, in service.WorkbenchSnapshotInput) (*service.WorkbenchSnapshotOutput, error) {
+	if f.wbSnapFn != nil {
+		return f.wbSnapFn(ctx, in)
+	}
+	return &service.WorkbenchSnapshotOutput{Demo: false}, nil
+}
+func (f *fakeService) WorkbenchDemoData(ctx context.Context) (*service.WorkbenchSnapshotOutput, error) {
+	if f.wbDemoFn != nil {
+		return f.wbDemoFn(ctx)
+	}
+	return &service.WorkbenchSnapshotOutput{Demo: true}, nil
+}
 
 type teeWriteCloser struct {
 	io.WriteCloser
@@ -262,7 +276,7 @@ func TestServer_ProtocolToolsErrorsAndIsolation(t *testing.T) {
 		t.Fatalf("client.Connect() error = %v", err)
 	}
 
-	// 1. Verify exact 19 registered tool names.
+	// 1. Verify exact 22 registered tool names.
 	listRes, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools() error = %v", err)
@@ -284,6 +298,7 @@ func TestServer_ProtocolToolsErrorsAndIsolation(t *testing.T) {
 		"lib_list",
 		"lib_search",
 		"memory_report",
+		"open_workbench",
 		"serial_diagnose",
 		"serial_monitor_read",
 		"serial_monitor_reset",
@@ -292,6 +307,8 @@ func TestServer_ProtocolToolsErrorsAndIsolation(t *testing.T) {
 		"serial_monitor_write",
 		"sketch_compile",
 		"sketch_upload",
+		"workbench_demo_data",
+		"workbench_refresh",
 	}
 	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") {
 		t.Fatalf("tools = %v, want %v", gotNames, wantNames)
@@ -619,6 +636,9 @@ func TestServer_ToolAnnotations(t *testing.T) {
 		"serial_monitor_write":     {readOnly: false, destructive: false, idempotent: false, openWorld: false},
 		"serial_monitor_reset":     {readOnly: false, destructive: true, idempotent: false, openWorld: false},
 		"serial_monitor_stop":      {readOnly: false, destructive: false, idempotent: true, openWorld: false},
+		"open_workbench":           {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"workbench_refresh":        {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"workbench_demo_data":      {readOnly: true, destructive: false, idempotent: true, openWorld: false},
 	}
 
 	if len(listRes.Tools) != len(want) {

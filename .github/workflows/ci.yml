@@ -172,3 +172,51 @@ jobs:
       - name: Run real arduino-cli integration tests
         shell: bash
         run: go test -tags=integration -v -count=1 -timeout 10m ./internal/arduino ./internal/service
+
+  webui-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: ui/workbench/package-lock.json
+
+      - name: Install, typecheck, test, and build Workbench UI
+        working-directory: ui/workbench
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Enforce embedded HTML bundle size ceiling
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="internal/webui/dist/workbench.html"
+          test -f "$bundle"
+          raw_size=$(wc -c < "$bundle")
+          gz_size=$(gzip -c "$bundle" | wc -c)
+          raw_kib=$(awk -v s="$raw_size" 'BEGIN { printf "%.2f", s / 1024 }')
+          gz_kib=$(awk -v s="$gz_size" 'BEGIN { printf "%.2f", s / 1024 }')
+          echo "Embedded workbench.html size: ${raw_size} bytes (${raw_kib} KiB) raw, ${gz_size} bytes (${gz_kib} KiB) gzipped"
+          if [ "$raw_size" -gt 614400 ]; then
+            echo "::error::Raw bundle size ${raw_size} bytes (${raw_kib} KiB) exceeds ceiling of 614400 bytes (600 KiB)."
+            exit 1
+          fi
+          if [ "$gz_size" -gt 153600 ]; then
+            echo "::error::Gzipped bundle size ${gz_size} bytes (${gz_kib} KiB) exceeds ceiling of 153600 bytes (150 KiB)."
+            exit 1
+          fi
+
+      - name: Verify committed embedded bundle is up to date
+        shell: bash
+        run: git diff --exit-code -- internal/webui/dist/workbench.html

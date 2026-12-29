@@ -28,6 +28,7 @@ import (
 	"github.com/leonardodslourenco/arduino-mcp/internal/memreport"
 	"github.com/leonardodslourenco/arduino-mcp/internal/serialmon"
 	"github.com/leonardodslourenco/arduino-mcp/internal/service"
+	"github.com/leonardodslourenco/arduino-mcp/internal/webui"
 )
 
 // appVersion can be overridden at build time via -ldflags "-X main.appVersion=...".
@@ -88,6 +89,7 @@ type config struct {
 	CLIDiscoverySource arduino.CLIDiscoverySource
 	SlogLevel          slog.Level
 	MemConfig          memreport.Config
+	UIProvider         webui.Provider
 }
 
 func main() {
@@ -198,6 +200,7 @@ func run(mcpOut *os.File, version string, workspaceFlags []string) error {
 		Version:        version,
 		Logger:         logger,
 		WorkspaceRoots: wsSet,
+		UIProvider:     cfg.UIProvider,
 		OnShutdown:     svc.CloseAll,
 	})
 	if err != nil {
@@ -324,6 +327,11 @@ func loadConfigWithFlags(
 		return config{}, err
 	}
 
+	uiProvider, err := webui.NewProvider(getenv("ARDUINO_MCP_APP_HTML"))
+	if err != nil {
+		return config{}, err
+	}
+
 	return config{
 		Workspace:          workspaces[0],
 		Workspaces:         workspaces,
@@ -334,6 +342,7 @@ func loadConfigWithFlags(
 		CLIDiscoverySource: cliRes.Source,
 		SlogLevel:          slogLevel,
 		MemConfig:          memCfg,
+		UIProvider:         uiProvider,
 	}, nil
 }
 
