@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"encoding/json"
 	"encoding/xml"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -50,6 +51,9 @@ func TestPluginManifestBundle(t *testing.T) {
 	} else if name != "arduino-mcp" {
 		t.Errorf("plugin.json name = %q, want arduino-mcp", name)
 	}
+	if defaultVersion != "2.0.0" {
+		t.Errorf("defaultVersion = %q, want %q", defaultVersion, "2.0.0")
+	}
 	if ver, _ := raw["version"].(string); ver != defaultVersion {
 		t.Errorf("plugin.json version = %q, want defaultVersion %q", ver, defaultVersion)
 	}
@@ -86,30 +90,18 @@ func TestPluginManifestBundle(t *testing.T) {
 		t.Fatalf("read logo %q: %v", logoPath, err)
 	}
 	if ext == ".svg" {
-		svgText := string(logoBytes)
-		var svgRoot struct {
-			XMLName xml.Name
+		validatePluginSVG(t, logoPath, logoBytes)
+	}
+	for _, svgRel := range []string{"assets/logo.svg", "assets/logo-teal.svg"} {
+		svgPath := filepath.Join(pluginDir, filepath.FromSlash(svgRel))
+		svgBytes, err := os.ReadFile(svgPath)
+		if err != nil {
+			t.Errorf("read %s: %v", svgPath, err)
+			continue
 		}
-		if err := xml.Unmarshal(logoBytes, &svgRoot); err != nil {
-			t.Errorf("logo.svg is not valid XML: %v", err)
-		} else if svgRoot.XMLName.Local != "svg" {
-			t.Errorf("logo.svg root element = %q, want svg", svgRoot.XMLName.Local)
-		}
-		lowerSVG := strings.ToLower(svgText)
-		if !strings.Contains(lowerSVG, "<svg") {
-			t.Errorf("logo.svg missing <svg element")
-		}
-		if strings.Contains(lowerSVG, "<script") {
-			t.Errorf("logo.svg must not contain <script>")
-		}
-		sanitized := strings.ReplaceAll(lowerSVG, `xmlns="http://www.w3.org/2000/svg"`, "")
-		if strings.Contains(sanitized, "http://") || strings.Contains(sanitized, "https://") {
-			t.Errorf("logo.svg must not contain external URLs")
-		}
-		vbRe := regexp.MustCompile(`viewBox\s*=\s*"\s*([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s*"`)
-		m := vbRe.FindStringSubmatch(svgText)
-		if len(m) != 5 || m[3] != m[4] {
-			t.Errorf("logo.svg must have a square viewBox, got match=%v", m)
+		validatePluginSVG(t, svgPath, svgBytes)
+		if !strings.Contains(string(svgBytes), `maskUnits="userSpaceOnUse"`) {
+			t.Errorf("%s must contain maskUnits=\"userSpaceOnUse\"", svgPath)
 		}
 	}
 
@@ -194,7 +186,59 @@ func TestPluginManifestBundle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read plugin README.md: %v", err)
 	}
-	if strings.TrimSpace(string(readmeBytes)) == "" {
+	readmeText := string(readmeBytes)
+	if strings.TrimSpace(readmeText) == "" {
 		t.Errorf("plugin README.md must be non-empty")
+	}
+	for _, needle := range []string{"2.0.0", "open_workbench", "22"} {
+		if !strings.Contains(readmeText, needle) {
+			t.Errorf("plugin README.md must reference %q", needle)
+		}
+	}
+
+	// 6. Ensure zero stale "arduino-doctor" references across all plugin files.
+	if err := filepath.WalkDir(pluginDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(strings.ToLower(string(data)), "arduino-doctor") {
+			t.Errorf("stale \"arduino-doctor\" reference found in %s", path)
+		}
+		return nil
+	}); err != nil {
+		t.Errorf("walk pluginDir: %v", err)
+	}
+}
+
+func validatePluginSVG(t *testing.T, svgPath string, svgBytes []byte) {
+	t.Helper()
+	svgText := string(svgBytes)
+	var svgRoot struct {
+		XMLName xml.Name
+	}
+	if err := xml.Unmarshal(svgBytes, &svgRoot); err != nil {
+		t.Errorf("%s is not valid XML: %v", svgPath, err)
+	} else if svgRoot.XMLName.Local != "svg" {
+		t.Errorf("%s root element = %q, want svg", svgPath, svgRoot.XMLName.Local)
+	}
+	lowerSVG := strings.ToLower(svgText)
+	if !strings.Contains(lowerSVG, "<svg") {
+		t.Errorf("%s missing <svg element", svgPath)
+	}
+	if strings.Contains(lowerSVG, "<script") {
+		t.Errorf("%s must not contain <script>", svgPath)
+	}
+	sanitized := strings.ReplaceAll(lowerSVG, `xmlns="http://www.w3.org/2000/svg"`, "")
+	if strings.Contains(sanitized, "http://") || strings.Contains(sanitized, "https://") {
+		t.Errorf("%s must not contain external URLs", svgPath)
+	}
+	vbRe := regexp.MustCompile(`viewBox\s*=\s*"\s*([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s+([0-9.-]+)\s*"`)
+	m := vbRe.FindStringSubmatch(svgText)
+	if len(m) != 5 || m[3] != m[4] {
+		t.Errorf("%s must have a square viewBox, got match=%v", svgPath, m)
 	}
 }

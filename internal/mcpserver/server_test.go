@@ -557,10 +557,10 @@ func TestServer_DefaultVersion(t *testing.T) {
 	}
 	initRes := session.InitializeResult()
 	if initRes == nil || initRes.ServerInfo == nil {
-		t.Fatalf("InitializeResult().ServerInfo = nil, want version %q", "1.3.1")
+		t.Fatalf("InitializeResult().ServerInfo = nil, want version %q", "2.0.0")
 	}
-	if initRes.ServerInfo.Version != "1.3.1" {
-		t.Errorf("ServerInfo.Version = %q, want %q", initRes.ServerInfo.Version, "1.3.1")
+	if initRes.ServerInfo.Version != "2.0.0" {
+		t.Errorf("ServerInfo.Version = %q, want %q", initRes.ServerInfo.Version, "2.0.0")
 	}
 
 	_ = session.Close()
