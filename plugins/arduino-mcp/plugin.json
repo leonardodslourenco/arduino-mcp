@@ -1,8 +1,8 @@
 {
   "name": "arduino-mcp",
   "displayName": "Arduino MCP",
-  "description": "Manage Arduino cores and libraries, diagnose builds, Flash/RAM usage, exclusive serial sessions, and ESP32/ESP8266 crash backtraces via arduino-cli using arduino-mcp.",
-  "version": "1.3.1",
+  "description": "Manage Arduino cores and libraries, inspect builds with Flash/RAM deltas, control exclusive serial sessions, decode ESP32/ESP8266 crash backtraces, and explore diagnostics in the embedded Arduino Workbench UI (22 MCP tools).",
+  "version": "2.0.0",
   "author": {
     "name": "Leonardo Lourenço"
   },
@@ -10,8 +10,8 @@
   "repository": "https://github.com/leonardodslourenco/arduino-mcp",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Check my local arduino-cli environment, installed cores/libraries, detected boards, and ESP addr2line toolchains.",
-    "Find the right board FQBN or missing library, install it safely, compile my sketch with Flash/RAM deltas, and upload while managing the serial monitor.",
-    "Diagnose my serial port for boot loops, wrong baud rate, or decode the latest ESP32/ESP8266 crash backtrace."
+    "Open the Arduino Workbench UI (open_workbench) to inspect my local environment, boards, serial telemetry, Flash/RAM deltas, and recent crash diagnostics.",
+    "Find the right board FQBN or missing library across the 22 tools, install it safely, compile with Flash/RAM deltas, and run a one-shot upload with boot capture.",
+    "Diagnose my serial port for boot loops or wrong baud rate, reset/write interactively, or decode the latest ESP32/ESP8266 crash backtrace."
   ]
 }
