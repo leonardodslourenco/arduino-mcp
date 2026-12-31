@@ -19,12 +19,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Scan secrets with gitleaks
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -37,12 +37,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 'stable'
+          go-version: '1.27.x'
           cache: true
 
       - name: Verify Git hook executable bits
@@ -100,18 +100,18 @@ jobs:
 
   integration-cli:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       ARDUINO_CLI_VERSION: "1.6.1"
       INSTALL_ESP32: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 'stable'
+          go-version: '1.27.x'
           cache: true
 
       - name: Install arduino-cli (pinned v1.6.1 with SHA-256 verification)
@@ -127,7 +127,7 @@ jobs:
           curl -fsSL -o "${tmp_dir}/${checksums}" "${base_url}/${checksums}"
           (
             cd "$tmp_dir"
-            grep -F "  ${archive}" "${checksums}" | sha256sum -c -
+            awk -v f="$archive" '$2 == f || $2 == ("*" f) { print; found=1 } END { if (!found) exit 1 }' "${checksums}" | sha256sum -c -
           )
           install_dir="${HOME}/.local/bin"
           mkdir -p "$install_dir"
@@ -136,12 +136,12 @@ jobs:
           "${install_dir}/arduino-cli" version
 
       - name: Cache Arduino data directory (~/.arduino15)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.arduino15
           key: arduino15-${{ runner.os }}-cli-${{ env.ARDUINO_CLI_VERSION }}-esp32-${{ env.INSTALL_ESP32 }}
           restore-keys: |
-            arduino15-${{ runner.os }}-cli-${{ env.ARDUINO_CLI_VERSION }}-
+            arduino15-${{ runner.os }}-cli-${{ env.ARDUINO_CLI_VERSION }}-esp32-${{ env.INSTALL_ESP32 }}-
 
       - name: Install required Arduino cores
         shell: bash
@@ -159,10 +159,10 @@ jobs:
             need_index=true
           fi
           if [ "$need_index" = "true" ]; then
-            arduino-cli core update-index
+            timeout 5m arduino-cli core update-index
             for core in "${missing[@]}"; do
               echo "Installing core: ${core}"
-              arduino-cli core install "${core}"
+              timeout 15m arduino-cli core install "${core}"
             done
           else
             echo "All required cores already present in cache."
@@ -178,7 +178,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
