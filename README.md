@@ -54,6 +54,26 @@ Agent patches sensor.cpp    ->  sketch_upload(sketch_path="sensor", compile_firs
 - **Security & fallback:** Strict empty-domain CSP (`connectDomains`/`resourceDomains`/`frameDomains`/`baseUriDomains: []`), zero `innerHTML`/`outerHTML`/`eval`, zero `localStorage`/`IndexedDB`/cookies, capability-gated host calls (`app.getHostCapabilities()`), and **100% backwards-compatible JSON/text fallback** on non-UI MCP clients.
 - **Size ceiling (CI-enforced):** Embedded bundle is guarded by the `webui-drift` workflow (`<= 600 KiB` raw / `<= 150 KiB` gzipped; currently `~520 KiB` raw / `~126 KiB` gzipped).
 
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/workbench-memory-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/workbench-memory-light.png" />
+  <img src="docs/screenshots/workbench-memory-light.png" alt="Arduino Workbench — Memory & Build Delta view with reactive circular Flash/RAM donut charts" width="820" />
+</picture>
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/workbench-crash-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/workbench-crash-light.png" />
+  <img src="docs/screenshots/workbench-crash-light.png" alt="Arduino Workbench — Crash Backtrace Explorer with symbolicated ESP32 frames and CPU registers" width="820" />
+</picture>
+
+<sub><em>Synthetic demo snapshots (<code>workbench_demo_data</code>). Automatically switches between light and dark screenshots based on your GitHub theme.</em></sub>
+
+</div>
+
 ---
 
 ## Quick Start
